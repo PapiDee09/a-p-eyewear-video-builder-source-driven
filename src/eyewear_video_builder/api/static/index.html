@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A&amp;P — Eyewear Video Builder</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">A&amp;P</span>
+      <span class="brand-sep"></span>
+      <span class="brand-title">EYEWEAR VIDEO BUILDER</span>
+      <span class="badge badge-subtle" id="engineStatusBadge">Checking engine…</span>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-ghost" id="btnReviewQueue">Review Queue <span class="count-pill" id="reviewCountPill">0</span></button>
+      <button class="btn btn-ghost" id="btnResetDraft">Reset</button>
+      <button class="btn btn-ghost" id="btnDuplicateDraft">Duplicate</button>
+      <button class="btn btn-secondary" id="btnSaveDraft">Save Draft</button>
+      <button class="btn btn-secondary" id="btnRenderPreview">Render 720p Preview</button>
+      <button class="btn btn-primary" id="btnRenderProduction">Render Production</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT — SOURCE AND ASSETS -->
+    <aside class="pane pane-left">
+      <div class="pane-header">
+        <h2>Source &amp; Assets</h2>
+      </div>
+      <div class="pane-body">
+        <div class="field-group">
+          <label for="selectCollection">Collection</label>
+          <select id="selectCollection"></select>
+        </div>
+        <div class="field-group">
+          <label for="selectProduct">Product</label>
+          <select id="selectProduct"></select>
+        </div>
+        <div class="field-group">
+          <label for="selectVariant">Variant</label>
+          <select id="selectVariant"></select>
+        </div>
+        <div class="field-group">
+          <label for="selectDraft">Saved Drafts</label>
+          <select id="selectDraft"></select>
+        </div>
+
+        <section class="panel-card" id="readinessCard">
+          <div class="card-title-row">
+            <h3>Reconstruction Readiness</h3>
+            <span class="badge" id="reconLevelBadge">—</span>
+          </div>
+          <div class="meta-grid">
+            <div><span class="meta-label">Max Source</span><strong id="metaMaxRes">—</strong></div>
+            <div><span class="meta-label">Native 4K</span><strong id="metaNative4k">—</strong></div>
+            <div><span class="meta-label">Foldables Mech</span><strong id="metaFoldMech">—</strong></div>
+          </div>
+          <div id="readinessWarnings" class="warning-list"></div>
+          <div id="missingViewsList" class="missing-list"></div>
+        </section>
+
+        <section class="panel-card">
+          <h3>Source Photographs</h3>
+          <div id="sourcePhotoGrid" class="asset-grid"></div>
+        </section>
+
+        <section class="panel-card">
+          <h3>Source Videos</h3>
+          <div id="sourceVideoList" class="video-list"></div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- CENTRE — LIVE PRODUCT PREVIEW -->
+    <section class="pane pane-centre">
+      <div class="preview-toolbar">
+        <div class="toolbar-group">
+          <label class="inline-label">View</label>
+          <div id="angleSwitcher" class="segmented"></div>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-xs" id="btnCompareToggle">Before / After</button>
+          <button class="btn btn-xs" id="btnComponentInspect">Component Masks</button>
+          <button class="btn btn-xs" id="btnMaskRefineMode">Refine Mask</button>
+          <button class="btn btn-xs" id="btnFullscreen">Fullscreen</button>
+        </div>
+      </div>
+
+      <div class="stage-wrapper" id="stageWrapper">
+        <div class="stage-empty" id="stageEmpty">
+          <p>Connect an A&amp;P catalog and select a product variant to inspect verified source assets.</p>
+        </div>
+        <div class="stage-viewport" id="stageViewport" hidden>
+          <div class="stage-canvas-stack" id="stageCanvasStack">
+            <img id="previewAfterImg" alt="Customised eyewear preview" />
+            <div class="before-clip" id="beforeClip" hidden>
+              <img id="previewBeforeImg" alt="Original eyewear source" />
+            </div>
+            <div class="split-handle" id="splitHandle" hidden></div>
+            <img id="maskOverlayImg" class="mask-overlay" alt="Component mask overlay" hidden />
+            <canvas id="maskDrawCanvas" class="mask-draw-canvas" hidden></canvas>
+          </div>
+        </div>
+        <div class="mask-refine-bar" id="maskRefineBar" hidden>
+          <span>Manual Mask Refinement</span>
+          <select id="selectRefineComponent"></select>
+          <select id="selectRefineMode">
+            <option value="replace">Replace</option>
+            <option value="add">Add</option>
+            <option value="subtract">Subtract</option>
+          </select>
+          <button class="btn btn-xs btn-primary" id="btnSaveMaskPolygon">Save Verified Mask</button>
+          <button class="btn btn-xs btn-ghost" id="btnClearPolygon">Clear</button>
+        </div>
+      </div>
+
+      <div class="timeline-bar">
+        <button class="btn btn-xs btn-secondary" id="btnPlayToggle">Play</button>
+        <input type="range" id="timelineScrubber" min="0" max="100" value="50" />
+        <span class="mono" id="timelineReadout">50%</span>
+        <span class="toolbar-sep"></span>
+        <label class="inline-label">Zoom</label>
+        <input type="range" id="zoomSlider" min="50" max="250" value="100" class="zoom-slider" />
+        <span class="mono" id="zoomReadout">100%</span>
+      </div>
+
+      <div class="job-status-banner" id="activeJobBanner" hidden>
+        <div class="job-banner-row">
+          <strong id="activeJobTitle">Rendering…</strong>
+          <span class="mono" id="activeJobStats">0%</span>
+          <button class="btn btn-xs btn-ghost" id="btnCancelActiveJob">Cancel</button>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="activeJobProgressFill"></div></div>
+      </div>
+    </section>
+
+    <!-- RIGHT — PRODUCT AND MOTION CONTROLS -->
+    <aside class="pane pane-right">
+      <div class="pane-header">
+        <h2>Product &amp; Motion Controls</h2>
+      </div>
+      <div class="pane-body">
+        <!-- Temple Colour Customisation -->
+        <details class="control-section" open>
+          <summary>Temple Colours</summary>
+          <div class="section-content">
+            <div class="row-between">
+              <div class="segmented" id="templeTargetSeg">
+                <button class="active" data-target="both">Both</button>
+                <button data-target="left">Left</button>
+                <button data-target="right">Right</button>
+              </div>
+              <button class="btn btn-xs btn-ghost" id="btnRestoreTemples">Restore Original</button>
+            </div>
+            <div class="swatch-row" id="templeSwatchRow"></div>
+            <div class="field-row">
+              <label for="templeHexInput">Custom HEX</label>
+              <div class="color-input-wrap">
+                <input type="color" id="templeColorPicker" value="#1E1E1E" />
+                <input type="text" id="templeHexInput" placeholder="#1E1E1E" maxlength="7" />
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="templeMaterialSelect">Surface Material</label>
+              <select id="templeMaterialSelect">
+                <option value="auto">Auto-Detect</option>
+                <option value="glossy_acetate">Glossy Acetate</option>
+                <option value="matte_acetate">Matte Acetate</option>
+                <option value="polished_metal">Polished Metal</option>
+                <option value="brushed_metal">Brushed Metal</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
+        <!-- Lens Colour Customisation -->
+        <details class="control-section" open>
+          <summary>Lens Colours</summary>
+          <div class="section-content">
+            <div class="row-between">
+              <div class="segmented" id="lensTargetSeg">
+                <button class="active" data-target="both">Both</button>
+                <button data-target="left">Left</button>
+                <button data-target="right">Right</button>
+              </div>
+              <button class="btn btn-xs btn-ghost" id="btnRestoreLenses">Restore Original</button>
+            </div>
+            <div class="field-row">
+              <label for="lensPresetSelect">Optical Preset</label>
+              <select id="lensPresetSelect">
+                <option value="original">Original Source</option>
+                <option value="clear">Clear</option>
+                <option value="smoke_grey">Smoke-Grey</option>
+                <option value="black_tinted">Black-Tinted</option>
+                <option value="brown_tinted">Brown-Tinted</option>
+                <option value="blue_tinted">Blue-Tinted</option>
+                <option value="green_tinted">Green-Tinted</option>
+                <option value="custom">Custom HEX</option>
+              </select>
+            </div>
+            <div class="field-row" id="lensCustomHexRow" hidden>
+              <label for="lensHexInput">Custom Lens HEX</label>
+              <div class="color-input-wrap">
+                <input type="color" id="lensColorPicker" value="#4A5568" />
+                <input type="text" id="lensHexInput" value="#4A5568" maxlength="7" />
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="lensTintRange">Tint Intensity <span class="mono" id="lensTintVal">0.55</span></label>
+              <input type="range" id="lensTintRange" min="0" max="1" step="0.02" value="0.55" />
+            </div>
+            <div class="field-row">
+              <label for="lensVltRange">Light Transmission (VLT) <span class="mono" id="lensVltVal">35%</span></label>
+              <input type="range" id="lensVltRange" min="0.05" max="0.98" step="0.01" value="0.35" />
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="lensGradientCheck" /> Gradient Tinting
+            </label>
+          </div>
+        </details>
+
+        <!-- Motion Profile -->
+        <details class="control-section" open>
+          <summary>Motion Profile</summary>
+          <div class="section-content">
+            <div class="field-group">
+              <label for="motionProfileSelect">Supported Product Motion</label>
+              <select id="motionProfileSelect"></select>
+              <p class="helper-text" id="motionEligibilityNote"></p>
+            </div>
+          </div>
+        </details>
+
+        <!-- Studio Environment (Progressive Disclosure) -->
+        <details class="control-section">
+          <summary>Studio Environment &amp; Lighting</summary>
+          <div class="section-content">
+            <div class="field-row">
+              <label for="bgModeSelect">Background</label>
+              <select id="bgModeSelect">
+                <option value="pure_white">Pure Studio White (#FFFFFF)</option>
+                <option value="pure_black">Pure Black (#000000)</option>
+                <option value="neutral_grey">Neutral Grey (#E5E5E7)</option>
+                <option value="transparent">Transparent (Alpha)</option>
+                <option value="custom">Custom Solid Colour</option>
+              </select>
+            </div>
+            <div class="field-row" id="bgCustomRow" hidden>
+              <label for="bgCustomHex">Background HEX</label>
+              <input type="color" id="bgCustomHex" value="#FFFFFF" />
+            </div>
+            <div class="field-row">
+              <label for="lightingModeSelect">Lighting</label>
+              <select id="lightingModeSelect">
+                <option value="soft_studio">Soft Studio</option>
+                <option value="directional">Directional</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="contactShadowRange">Contact Shadow</label>
+              <input type="range" id="contactShadowRange" min="0" max="1" step="0.05" value="0.28" />
+            </div>
+            <div class="field-row">
+              <label for="reflectionRange">Reflection Intensity</label>
+              <input type="range" id="reflectionRange" min="0" max="1" step="0.05" value="0.14" />
+            </div>
+            <div class="field-row">
+              <label for="cameraDistanceRange">Camera Distance</label>
+              <input type="range" id="cameraDistanceRange" min="0.6" max="1.8" step="0.05" value="1.0" />
+            </div>
+            <div class="field-row">
+              <label for="focalLengthRange">Focal Length (mm)</label>
+              <input type="range" id="focalLengthRange" min="35" max="135" step="5" value="85" />
+            </div>
+          </div>
+        </details>
+
+        <!-- Output Settings -->
+        <details class="control-section">
+          <summary>Output &amp; Encoding</summary>
+          <div class="section-content">
+            <div class="field-row">
+              <label for="outputResolution">Resolution</label>
+              <select id="outputResolution">
+                <option value="720p">720p Draft Preview</option>
+                <option value="1080p" selected>1080p Production</option>
+                <option value="4k">4K UHD (Native Only)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="outputAspect">Aspect Ratio</label>
+              <select id="outputAspect">
+                <option value="16:9">16:9 Landscape</option>
+                <option value="1:1">1:1 Square</option>
+                <option value="9:16">9:16 Portrait</option>
+                <option value="4:5">4:5 Product Page</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="outputFps">Frame Rate</label>
+              <select id="outputFps">
+                <option value="24">24 FPS</option>
+                <option value="30" selected>30 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="outputDuration">Duration (s)</label>
+              <input type="number" id="outputDuration" min="1" max="30" step="0.5" value="4" />
+            </div>
+            <div class="field-row">
+              <label for="outputFormat">Format</label>
+              <select id="outputFormat">
+                <option value="mp4">MP4 (H.264)</option>
+                <option value="webm_alpha">WebM Transparent (VP9 Alpha)</option>
+                <option value="png_sequence">PNG Image Sequence (RGBA ZIP)</option>
+              </select>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </main>
+
+  <!-- HUMAN REVIEW & SCREENING QUEUE MODAL -->
+  <div class="modal-backdrop" id="reviewModal" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>Product Fidelity Screening &amp; Human Review Queue</h2>
+        <button class="btn btn-xs btn-ghost" id="btnCloseReviewModal">Close</button>
+      </div>
+      <div class="modal-body review-layout">
+        <div class="review-list" id="reviewJobList"></div>
+        <div class="review-detail" id="reviewDetailPane">
+          <p class="helper-text">Select a rendered job to inspect source comparison, frame-by-frame output, and screening results.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
