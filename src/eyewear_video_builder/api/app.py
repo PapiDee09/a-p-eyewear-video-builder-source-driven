@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import Depends, FastAPI, File, Header, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -40,6 +40,10 @@ from eyewear_video_builder.engine.renderer_3d import (
     verify_3d_model_against_photos,
 )
 from eyewear_video_builder.engine.segmentation import ComponentMaskManager, load_rgba_image
+from eyewear_video_builder.engine.video_recolor import (
+    VideoRecolorConfig,
+    preview_recolored_video_frame,
+)
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
 from eyewear_video_builder.jobs.worker import RenderJobManager
 from eyewear_video_builder.models.catalog import AssetMediaType, ViewAngle
@@ -56,7 +60,7 @@ from eyewear_video_builder.models.presets import (
     ProductionPreset,
     evaluate_preset_against_readiness,
 )
-from eyewear_video_builder.models.render import OutputSpec, RenderMode
+from eyewear_video_builder.models.render import OutputFormat, OutputSpec, RenderMode
 from eyewear_video_builder.models.review import ReviewAction, ReviewDecisionRequest
 from eyewear_video_builder.security.auth import verify_operator_token
 from eyewear_video_builder.storage.repository import BuilderRepository, utc_now
@@ -159,6 +163,20 @@ class PresetCreateRequest(BaseModel):
     output_spec: OutputSpec = Field(default_factory=OutputSpec)
     camera_trajectory: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+
+
+class VideoPreviewRequest(BaseModel):
+    config: VideoRecolorConfig = Field(default_factory=VideoRecolorConfig)
+    progress: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_width: int = Field(default=720, ge=240, le=1280)
+
+
+class VideoRenderRequest(BaseModel):
+    config: VideoRecolorConfig = Field(default_factory=VideoRecolorConfig)
+    mode: RenderMode = RenderMode.PRODUCTION
+    output_format: OutputFormat = OutputFormat.MP4_H264
+    max_output_long_side: int | None = Field(default=None, ge=320, le=3840)
+    idempotency_key: str | None = None
 
 
 class BuilderAppState:
@@ -337,9 +355,48 @@ def create_app(
             )
         with tempfile.TemporaryDirectory(prefix="eyb_upload_") as td:
             tmp_zip = Path(td) / Path(file.filename).name
-            content = await file.read()
-            tmp_zip.write_bytes(content)
+            with tmp_zip.open("wb") as out_fh:
+                while chunk := await file.read(1024 * 1024):
+                    out_fh.write(chunk)
             manifest = import_product_package_zip(tmp_zip, root)
+        prod = state.catalog.get_product(manifest.product.product_id)
+        var = prod.variants[0]
+        readiness = evaluate_readiness(prod, var, catalog=state.catalog)
+        return {"package": manifest.model_dump(), "readiness": readiness.model_dump()}
+
+    @app.post("/api/catalog/import/video")
+    async def import_single_source_video(
+        file: UploadFile = File(...),
+        brand_name: str = Form(default=""),
+        collection_name: str = Form(default="Source Video Studio"),
+        product_name: str = Form(default=""),
+        variant_name: str = Form(default="Master Source Video"),
+        is_foldable: bool = Form(default=True),
+        _op: str = Depends(require_operator),
+    ) -> dict[str, Any]:
+        root = _require_writable_catalog_root()
+        if not file.filename or Path(file.filename).suffix.lower() not in {".mp4", ".mov", ".webm", ".mkv"}:
+            raise BuilderError(
+                BuilderErrorCode.MISSING_PRODUCT_ASSETS,
+                "Source video upload must be an .mp4, .mov, .webm, or .mkv file.",
+                http_status=400,
+            )
+        safe_name = Path(file.filename).name
+        with tempfile.TemporaryDirectory(prefix="eyb_vid_upload_") as td:
+            tmp_vid = Path(td) / safe_name
+            with tmp_vid.open("wb") as out_fh:
+                while chunk := await file.read(1024 * 1024):
+                    out_fh.write(chunk)
+            manifest = import_local_folder(
+                source_folder=Path(td),
+                catalog_root=root,
+                brand_name=brand_name,
+                collection_name=collection_name or "Source Video Studio",
+                product_name=product_name or Path(safe_name).stem,
+                variant_name=variant_name or "Master Source Video",
+                is_foldable=is_foldable,
+                provenance_note="Direct single-file authentic source video import for Source-Video Recolouring.",
+            )
         prod = state.catalog.get_product(manifest.product.product_id)
         var = prod.variants[0]
         readiness = evaluate_readiness(prod, var, catalog=state.catalog)
@@ -438,6 +495,63 @@ def create_app(
             raise BuilderError(BuilderErrorCode.NOT_FOUND, f"Source asset '{asset_id}' not found.", http_status=404)
         local_path = state.catalog.resolve_asset_local_path(asset)
         return FileResponse(path=str(local_path))
+
+    # --- Source-Video Recolouring & Shadow-Preserving Studio Endpoints ---
+    @app.post("/api/products/{product_id}/variants/{variant_id}/assets/{asset_id}/video/preview")
+    def preview_source_video_recolor(
+        product_id: str,
+        variant_id: str,
+        asset_id: str,
+        req: VideoPreviewRequest,
+        _op: str = Depends(require_operator),
+    ) -> dict[str, Any]:
+        variant = state.catalog.get_variant(product_id, variant_id)
+        asset = next((a for a in variant.assets if a.asset_id == asset_id), None)
+        if asset is None or asset.media_type != AssetMediaType.VIDEO:
+            raise BuilderError(
+                BuilderErrorCode.NOT_FOUND,
+                f"Source video asset '{asset_id}' not found on variant '{variant_id}'.",
+                http_status=404,
+            )
+        video_path = state.catalog.resolve_asset_local_path(asset)
+        rec_rgba, orig_rgba, mask_rgba, stats = preview_recolored_video_frame(
+            video_path,
+            req.config,
+            progress=req.progress,
+            max_width=req.max_width,
+        )
+        return {
+            "asset_id": asset_id,
+            "width": int(rec_rgba.shape[1]),
+            "height": int(rec_rgba.shape[0]),
+            "customized_png_base64": base64.b64encode(_png_bytes(rec_rgba)).decode("ascii"),
+            "original_png_base64": base64.b64encode(_png_bytes(orig_rgba)).decode("ascii"),
+            "mask_overlay_png_base64": base64.b64encode(_png_bytes(mask_rgba)).decode("ascii"),
+            "stats": stats,
+        }
+
+    @app.post("/api/products/{product_id}/variants/{variant_id}/assets/{asset_id}/video/render")
+    def render_source_video_recolor(
+        product_id: str,
+        variant_id: str,
+        asset_id: str,
+        req: VideoRenderRequest,
+        idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
+        operator_id: str = Depends(require_operator),
+    ) -> dict[str, Any]:
+        key = req.idempotency_key or idempotency_header
+        job = state.job_manager.submit_video_recolor_job(
+            product_id=product_id,
+            variant_id=variant_id,
+            asset_id=asset_id,
+            config=req.config,
+            operator_id=operator_id,
+            mode=req.mode,
+            output_format=req.output_format,
+            max_output_long_side=req.max_output_long_side,
+            idempotency_key=key,
+        )
+        return job.model_dump()
 
     # --- Reusable Production Presets ---
     @app.get("/api/presets")
@@ -781,7 +895,11 @@ def create_app(
         return state.job_manager.retry_job(job_id, operator_id=operator_id).model_dump()
 
     @app.get("/api/jobs/{job_id}/media")
-    def get_job_media(job_id: str, _op: str = Depends(require_operator)) -> FileResponse:
+    def get_job_media(
+        job_id: str,
+        download: bool = Query(default=False),
+        _op: str = Depends(require_operator),
+    ) -> FileResponse:
         job = state.repo.get_job(job_id)
         if not job.output or not Path(job.output.output_path).is_file():
             raise BuilderError(BuilderErrorCode.NOT_FOUND, f"Rendered media not yet available for job '{job_id}'.", http_status=404)
@@ -792,7 +910,8 @@ def create_app(
             "still_png": "image/png",
             "still_jpg": "image/jpeg",
         }.get(job.output.format.value, "application/octet-stream")
-        return FileResponse(path=job.output.output_path, media_type=media_type)
+        filename = Path(job.output.output_path).name if download else None
+        return FileResponse(path=job.output.output_path, media_type=media_type, filename=filename)
 
     @app.get("/api/jobs/{job_id}/frames/{frame_index}")
     def get_job_review_frame(

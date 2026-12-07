@@ -198,15 +198,59 @@ def import_local_folder(
     prod_title = (product_name or src_dir.name).strip()
     col_slug = _slugify(collection_name)
     col_id = f"col_{col_slug}"
-    prod_id = f"prod_{_slugify(prod_title)}_{uuid.uuid4().hex[:6]}"
-    var_id = f"var_{_slugify(variant_name)}_{uuid.uuid4().hex[:6]}"
+    prod_slug = _slugify(prod_title)
+    var_slug = _slugify(variant_name)
+
+    discovered_files = sorted(p for p in src_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+    supported_files = [
+        p
+        for p in discovered_files
+        if p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+        or p.suffix.lower() in SUPPORTED_VIDEO_EXTS
+        or p.suffix.lower() in SUPPORTED_3D_EXTS
+    ]
+    if not supported_files:
+        raise BuilderError(
+            BuilderErrorCode.MISSING_PRODUCT_ASSETS,
+            f"No supported eyewear photos, videos, or 3D meshes (.glb/.gltf/.obj) found in '{src_dir}'.",
+            http_status=422,
+        )
+
+    # Idempotent deduplication: if an identical (collection, product, variant) package with the exact
+    # same source file SHA-256 set already exists in catalog_root/packages, reuse it instead of duplicating.
+    incoming_shas = sorted(compute_file_sha256(p) for p in supported_files)
+    packages_root = catalog_root.resolve() / "packages"
+    if packages_root.is_dir():
+        for existing_path in sorted(packages_root.glob("*/product_package.json")):
+            try:
+                existing_manifest = ProductPackageManifest.model_validate_json(
+                    existing_path.read_text(encoding="utf-8")
+                )
+            except Exception:
+                continue
+            if existing_manifest.collection.collection_id != col_id:
+                continue
+            if _slugify(existing_manifest.product.name) != prod_slug:
+                continue
+            if not existing_manifest.product.variants:
+                continue
+            existing_var = existing_manifest.product.variants[0]
+            if _slugify(existing_var.name) != var_slug:
+                continue
+            existing_shas = sorted(a.sha256 or "" for a in existing_var.assets)
+            if existing_shas == incoming_shas and all(
+                (catalog_root.resolve() / a.path_or_url).is_file() for a in existing_var.assets
+            ):
+                return existing_manifest
+
+    prod_id = f"prod_{prod_slug}_{uuid.uuid4().hex[:6]}"
+    var_id = f"var_{var_slug}_{uuid.uuid4().hex[:6]}"
     pkg_id = f"pkg_{prod_id}_{var_id}"
 
     pkg_dir = (catalog_root.resolve() / "packages" / pkg_id).resolve()
     assets_dir = pkg_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    discovered_files = sorted(p for p in src_dir.iterdir() if p.is_file() and not p.name.startswith("."))
     assets: list[SourceAsset] = []
     checksums: dict[str, str] = {}
 
@@ -215,7 +259,7 @@ def import_local_folder(
     if masks_root_src.is_dir():
         shutil.copytree(masks_root_src, pkg_dir / "masks", dirs_exist_ok=True)
 
-    for idx, src_file in enumerate(discovered_files):
+    for idx, src_file in enumerate(supported_files):
         ext = src_file.suffix.lower()
         if ext in SUPPORTED_IMAGE_EXTS:
             mtype = AssetMediaType.IMAGE

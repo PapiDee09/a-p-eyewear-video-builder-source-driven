@@ -64,6 +64,7 @@ def evaluate_readiness(
     from eyewear_video_builder.engine.renderer_3d import validate_3d_verification_receipt
 
     images: list[SourceAsset] = [a for a in variant.assets if a.media_type == AssetMediaType.IMAGE]
+    videos: list[SourceAsset] = [a for a in variant.assets if a.media_type == AssetMediaType.VIDEO]
     models_3d: list[SourceAsset] = [a for a in variant.assets if a.media_type == AssetMediaType.MODEL_3D]
     available_views_set = {a.view_angle for a in images}
     available_views = sorted(v.value for v in available_views_set)
@@ -170,7 +171,12 @@ def evaluate_readiness(
 
     warnings: list[str] = []
     if not images:
-        warnings.append("No verified source photographs are attached to this product variant.")
+        if videos:
+            warnings.append(
+                f"No still photographs attached ({len(videos)} authentic source video(s) ready for Source-Video Recolouring & Studio Replacement)."
+            )
+        else:
+            warnings.append("No verified source photographs are attached to this product variant.")
     if not supports_4k_native and images:
         warnings.append(
             f"Native 4K UHD blocked: source max {max_w}x{max_h} (usable foreground {usable_w}x{usable_h}) "
@@ -404,7 +410,8 @@ def evaluate_readiness(
         warnings=warnings,
         evidence={
             "image_count": len(images),
-            "video_count": sum(1 for a in variant.assets if a.media_type == AssetMediaType.VIDEO),
+            "video_count": len(videos),
+            "supports_source_video_recolor": len(videos) > 0,
             "model_3d_count": len(models_3d),
             "verified_3d_projection": verified_3d,
             "verified_3d_asset_id": verified_3d_asset_id,

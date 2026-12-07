@@ -19,6 +19,11 @@
     readiness: null,
     activeViewAngle: null,
     activeAssetId: null,
+    activeVideoAssetId: null,
+    lastVideoMaskOverlayB64: null,
+    videoKeepOriginalBg: true,
+    videoPreserveShadow: 0.85,
+    protectMetallicHardware: true,
     compareEnabled: false,
     maskInspectEnabled: false,
     maskRefineEnabled: false,
@@ -195,6 +200,10 @@
     if (!p || !v) return;
     setWorkflowState("Preview", "badge-subtle");
     state.readiness = await api(`/api/products/${encodeURIComponent(p.product_id)}/variants/${encodeURIComponent(v.variant_id)}/readiness`);
+    const images = (v.assets || []).filter((a) => a.media_type === "image");
+    const videos = (v.assets || []).filter((a) => a.media_type === "video");
+    state.activeVideoAssetId = (!images.length && videos.length) ? videos[0].asset_id : null;
+    updateVideoModeUI();
     renderReadiness();
     renderSourceAssets();
     renderApprovedSwatches();
@@ -202,6 +211,40 @@
     await loadPresetsForVariant();
     await loadDraftsForVariant();
     await refreshPreview();
+  }
+
+  function updateVideoModeUI() {
+    const isVid = Boolean(state.activeVideoAssetId);
+    const keepRow = $("keepVideoBgRow");
+    const shadRow = $("videoShadowRow");
+    if (keepRow) keepRow.hidden = !isVid;
+    if (shadRow) shadRow.hidden = !isVid;
+    if (isVid) {
+      setWorkflowState("Source Video Recolour", "badge-ok");
+    }
+  }
+
+  function buildVideoRecolorConfig() {
+    const fHex = state.frame_colors.front_frame.enabled && state.frame_colors.front_frame.hex_code
+      ? state.frame_colors.front_frame.hex_code
+      : (state.temple_colors.left.enabled && state.temple_colors.left.hex_code ? state.temple_colors.left.hex_code : null);
+    const lens = state.lens_colors.left;
+    return {
+      frame_enabled: Boolean(fHex),
+      frame_hex: fHex,
+      frame_specular_preservation: 0.90,
+      frame_texture_preservation: 0.80,
+      protect_metallic_hardware: state.protectMetallicHardware,
+      lens_preset: lens.preset || "original",
+      lens_hex: lens.preset === "custom" ? lens.hex_code : null,
+      lens_tint_intensity: lens.tint_intensity ?? 0.62,
+      lens_light_transmission: lens.light_transmission ?? 0.32,
+      lens_reflection_preservation: 0.90,
+      keep_original_background: state.videoKeepOriginalBg,
+      background_mode: state.studio.background_mode || "pure_white",
+      custom_background_hex: state.studio.custom_background_hex || "#FFFFFF",
+      preserve_floor_shadow: state.videoPreserveShadow
+    };
   }
 
   function renderReadiness() {
@@ -243,7 +286,11 @@
       : `<p class="helper-text">No verified source photographs attached.</p>`;
 
     $("sourceVideoList").innerHTML = videos.length
-      ? videos.map((a) => `<div class="helper-text">Video: ${a.asset_id} (${a.view_angle})</div>`).join("")
+      ? videos.map((a) => `
+          <button class="btn btn-xs ${state.activeVideoAssetId === a.asset_id ? "btn-primary" : "btn-secondary"}" data-video-asset="${a.asset_id}" style="width:100%;text-align:left;margin-bottom:4px">
+            ${state.activeVideoAssetId === a.asset_id ? "▶ Active Video: " : "🎬 Recolour Video: "}${a.asset_id}
+          </button>
+        `).join("")
       : `<p class="helper-text">No source videos attached.</p>`;
 
     $("source3dList").innerHTML = models.length
@@ -255,20 +302,32 @@
       state.activeViewAngle = angles[0] || null;
     }
     $("angleSwitcher").innerHTML = angles
-      .map((ang) => `<button class="${ang === state.activeViewAngle ? "active" : ""}" data-angle="${ang}">${ang.replace(/_/g, " ")}</button>`)
+      .map((ang) => `<button class="${!state.activeVideoAssetId && ang === state.activeViewAngle ? "active" : ""}" data-angle="${ang}">${ang.replace(/_/g, " ")}</button>`)
       .join("");
 
     $("sourcePhotoGrid").querySelectorAll(".asset-thumb").forEach((el) => {
       el.addEventListener("click", () => {
+        state.activeVideoAssetId = null;
         state.activeViewAngle = el.dataset.angle;
         state.activeAssetId = el.dataset.asset;
+        updateVideoModeUI();
         renderSourceAssets();
         refreshPreview(false);
       });
     });
+    $("sourceVideoList").querySelectorAll("[data-video-asset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeVideoAssetId = btn.dataset.videoAsset;
+        updateVideoModeUI();
+        renderSourceAssets();
+        refreshPreview(true);
+      });
+    });
     $("angleSwitcher").querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => {
+        state.activeVideoAssetId = null;
         state.activeViewAngle = btn.dataset.angle;
+        updateVideoModeUI();
         renderSourceAssets();
         refreshPreview(false);
       });
@@ -461,6 +520,30 @@
 
   async function refreshPreview(useMotion = true) {
     if (!state.selectedProduct || !state.selectedVariant) return;
+    if (state.activeVideoAssetId) {
+      try {
+        const p = state.selectedProduct.product_id;
+        const v = state.selectedVariant.variant_id;
+        const a = state.activeVideoAssetId;
+        const res = await api(`/api/products/${encodeURIComponent(p)}/variants/${encodeURIComponent(v)}/assets/${encodeURIComponent(a)}/video/preview`, {
+          method: "POST",
+          body: JSON.stringify({
+            config: buildVideoRecolorConfig(),
+            progress: state.progress,
+            max_width: 720
+          })
+        });
+        state.lastVideoMaskOverlayB64 = res.mask_overlay_png_base64;
+        $("previewAfterImg").src = `data:image/png;base64,${res.customized_png_base64}`;
+        $("previewBeforeImg").src = `data:image/png;base64,${res.original_png_base64}`;
+        $("stageEmpty").hidden = true;
+        $("stageViewport").hidden = false;
+        if (state.maskInspectEnabled) updateMaskOverlay();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+      return;
+    }
     if (!state.readiness || state.readiness.supported_level === "insufficient") {
       $("stageEmpty").hidden = false;
       $("stageViewport").hidden = true;
@@ -493,6 +576,10 @@
   }
 
   function updateMaskOverlay() {
+    if (state.activeVideoAssetId && state.lastVideoMaskOverlayB64) {
+      $("maskOverlayImg").src = `data:image/png;base64,${state.lastVideoMaskOverlayB64}`;
+      return;
+    }
     if (!state.selectedProduct || !state.selectedVariant || !state.activeAssetId) return;
     const p = state.selectedProduct.product_id;
     const v = state.selectedVariant.variant_id;
@@ -556,6 +643,27 @@
 
   async function submitRender(mode) {
     try {
+      if (state.activeVideoAssetId) {
+        const p = state.selectedProduct.product_id;
+        const v = state.selectedVariant.variant_id;
+        const a = state.activeVideoAssetId;
+        const fmt = $("outputFormat").value === "webm_alpha" ? "webm_alpha" : "mp4";
+        const job = await api(`/api/products/${encodeURIComponent(p)}/variants/${encodeURIComponent(v)}/assets/${encodeURIComponent(a)}/video/render`, {
+          method: "POST",
+          body: JSON.stringify({
+            config: buildVideoRecolorConfig(),
+            mode,
+            output_format: fmt,
+            max_output_long_side: mode === "preview" ? 720 : null
+          })
+        });
+        state.activeJobId = job.job_id;
+        $("activeJobBanner").hidden = false;
+        setWorkflowState("Recolouring Video", "badge-warn");
+        pollActiveJob();
+        showToast(`Started source-video ${mode} render ${job.job_id}`);
+        return;
+      }
       const draft = await ensureDraftSaved();
       const job = await api("/api/jobs", {
         method: "POST",
@@ -660,10 +768,13 @@
         ${limsHtml}
         <div class="review-compare">
           <div>
-            <label>Rendered Output</label>
+            <div class="row-between" style="margin-bottom:6px">
+              <label>Rendered Output</label>
+              <a class="btn btn-xs btn-secondary" id="btnDownloadJobMedia" href="/api/jobs/${encodeURIComponent(job.job_id)}/media?download=1" download>Download Output</a>
+            </div>
             ${isVideo ? `<video controls loop src="/api/jobs/${encodeURIComponent(job.job_id)}/media"></video>`
               : isStill ? `<img src="/api/jobs/${encodeURIComponent(job.job_id)}/media" alt="Still export" />`
-              : `<a href="/api/jobs/${encodeURIComponent(job.job_id)}/media">Download PNG Sequence ZIP</a>`}
+              : `<a href="/api/jobs/${encodeURIComponent(job.job_id)}/media?download=1" download>Download PNG Sequence ZIP</a>`}
           </div>
           <div>
             <label>Frame-by-Frame Inspection (<span id="revFrameIdx">0</span>/${Math.max(0, job.output.frame_count - 1)})</label>
@@ -796,6 +907,25 @@
         showToast(err.message, true);
       }
     });
+    $("btnRunVideoImport").addEventListener("click", async () => {
+      const f = $("impSourceVideoFile").files[0];
+      if (!f) { showToast("Select an .mp4/.mov eyewear video first.", true); return; }
+      const fd = new FormData();
+      fd.append("file", f);
+      fd.append("brand_name", $("impBrand").value.trim() || "A&P");
+      fd.append("collection_name", $("impCollection").value.trim() || "Source Video Studio");
+      fd.append("product_name", $("impProduct").value.trim() || "");
+      fd.append("variant_name", $("impVariant").value.trim() || "Master Video");
+      fd.append("is_foldable", String($("impFoldable").checked));
+      try {
+        const res = await api("/api/catalog/import/video", { method: "POST", body: fd });
+        $("importModal").hidden = true;
+        showToast(`Imported source video '${res.package.product.name}' — ready to recolour!`);
+        await loadCollections();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
     $("btnExportPackage").addEventListener("click", () => {
       if (!state.selectedProduct || !state.selectedVariant) return;
       window.location.href = `/api/products/${encodeURIComponent(state.selectedProduct.product_id)}/variants/${encodeURIComponent(state.selectedVariant.variant_id)}/export-package`;
@@ -881,6 +1011,19 @@
     $("frameHexInput").addEventListener("change", applyFrameState);
     $("frameMaterialSelect").addEventListener("change", applyFrameState);
     $("bridgeLinkedCheck").addEventListener("change", applyFrameState);
+    $("protectHardwareCheck").addEventListener("change", (e) => {
+      state.protectMetallicHardware = e.target.checked;
+      refreshPreview();
+    });
+    $("keepVideoBgCheck").addEventListener("change", (e) => {
+      state.videoKeepOriginalBg = e.target.checked;
+      refreshPreview();
+    });
+    $("videoShadowPreserveRange").addEventListener("change", (e) => {
+      state.videoPreserveShadow = parseFloat(e.target.value);
+      $("videoShadowPreserveVal").textContent = `${Math.round(state.videoPreserveShadow * 100)}%`;
+      refreshPreview();
+    });
     $("bridgeColorPicker").addEventListener("input", (e) => {
       $("bridgeHexInput").value = e.target.value.toUpperCase();
       applyFrameState();

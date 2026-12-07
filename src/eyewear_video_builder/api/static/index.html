@@ -209,6 +209,9 @@
             <label class="checkbox-row">
               <input type="checkbox" id="bridgeLinkedCheck" checked /> Link Bridge to Front Frame
             </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="protectHardwareCheck" checked /> Protect Metallic Hardware (Hinges / Rivets / Logos)
+            </label>
             <div class="field-row" id="bridgeCustomRow" hidden>
               <label for="bridgeHexInput">Independent Bridge HEX</label>
               <div class="color-input-wrap">
@@ -314,6 +317,13 @@
         <details class="control-section">
           <summary>Studio Environment &amp; Lighting</summary>
           <div class="section-content">
+            <label class="checkbox-row" id="keepVideoBgRow" hidden>
+              <input type="checkbox" id="keepVideoBgCheck" checked /> Keep Original Video Studio Background
+            </label>
+            <div class="field-row" id="videoShadowRow" hidden>
+              <label for="videoShadowPreserveRange">Preserve Real Floor Shadow <span class="mono" id="videoShadowPreserveVal">85%</span></label>
+              <input type="range" id="videoShadowPreserveRange" min="0" max="1" step="0.05" value="0.85" />
+            </div>
             <div class="field-row">
               <label for="bgModeSelect">Background</label>
               <select id="bgModeSelect">
@@ -439,6 +449,13 @@
           <div class="section-content" style="padding:0">
             <input type="file" id="impPackageZipFile" accept=".zip" />
             <button class="btn btn-secondary" id="btnRunZipImport">Upload &amp; Import Package ZIP</button>
+          </div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+          <h3>3. Source Video Quick Import (.mp4 / .mov)</h3>
+          <div class="section-content" style="padding:0">
+            <p class="helper-text" style="margin:0 0 6px">Import an authentic eyewear folding/studio video for frame, lens &amp; studio recolouring.</p>
+            <input type="file" id="impSourceVideoFile" accept=".mp4,.mov,.webm,.mkv,video/*" />
+            <button class="btn btn-primary" id="btnRunVideoImport">Upload &amp; Open in Video Recolour Mode</button>
           </div>
         </div>
         <div class="panel-card">

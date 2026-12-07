@@ -31,6 +31,10 @@ class FilesystemCatalogAdapter(CatalogAdapter):
 
     def __init__(self, catalog_root: Path | None) -> None:
         self._root = catalog_root.resolve() if catalog_root is not None else None
+        # Bounded stat-keyed cache (path, mtime_ns, size) -> (sha256, width, height) to avoid
+        # re-hashing large video files or repeatedly opening images on every catalog read.
+        self._asset_meta_cache: dict[tuple[str, int, int], tuple[str, int | None, int | None]] = {}
+        self._max_meta_cache_entries = 512
 
     def source_root_path(self) -> Path | None:
         return self._root
@@ -97,16 +101,25 @@ class FilesystemCatalogAdapter(CatalogAdapter):
         asset = SourceAsset.model_validate(raw_asset)
         local_path = self._resolve_raw_path(asset.path_or_url)
         if local_path.is_file():
-            sha = compute_file_sha256(local_path)
-            width = asset.width
-            height = asset.height
-            # Always verify actual pixel dimensions on disk rather than trusting declared metadata blindly
-            if asset.media_type == AssetMediaType.IMAGE:
-                try:
-                    with Image.open(local_path) as img:
-                        width, height = img.size
-                except Exception:
-                    pass
+            st = local_path.stat()
+            cache_key = (str(local_path), st.st_mtime_ns, st.st_size)
+            cached = self._asset_meta_cache.get(cache_key)
+            if cached is not None:
+                sha, width, height = cached
+            else:
+                sha = compute_file_sha256(local_path)
+                width = asset.width
+                height = asset.height
+                # Always verify actual pixel dimensions on disk rather than trusting declared metadata blindly
+                if asset.media_type == AssetMediaType.IMAGE:
+                    try:
+                        with Image.open(local_path) as img:
+                            width, height = img.size
+                    except Exception:
+                        pass
+                if len(self._asset_meta_cache) >= self._max_meta_cache_entries:
+                    self._asset_meta_cache.clear()
+                self._asset_meta_cache[cache_key] = (sha, width, height)
             asset = asset.model_copy(update={"sha256": sha, "width": width, "height": height})
         return asset
 

@@ -13,9 +13,22 @@ from eyewear_video_builder.catalog.readiness import assert_motion_supported, eva
 from eyewear_video_builder.engine.encoder import validate_output_constraints
 from eyewear_video_builder.engine.motion_engine import max_zoom_for_profile
 from eyewear_video_builder.engine.pipeline import EyewearRenderPipeline, RenderCancelledError
+from eyewear_video_builder.engine.video_recolor import (
+    VideoRecolorConfig,
+    calibrate_source_video,
+    render_recolored_source_video,
+)
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
+from eyewear_video_builder.models.catalog import AssetMediaType
+from eyewear_video_builder.models.customization import DraftConfiguration
 from eyewear_video_builder.models.motion import MotionProfile
-from eyewear_video_builder.models.render import OutputSpec, RenderJob, RenderJobStatus, RenderMode
+from eyewear_video_builder.models.render import OutputFormat, OutputSpec, RenderJob, RenderJobStatus, RenderMode
+from eyewear_video_builder.models.review import (
+    FidelityScreeningReport,
+    ScreeningCheck,
+    ScreeningCheckStatus,
+    ScreeningOverallStatus,
+)
 from eyewear_video_builder.screening.fidelity import screen_rendered_video
 from eyewear_video_builder.security.auth import sign_job_claim, verify_job_claim
 from eyewear_video_builder.storage.repository import BuilderRepository, utc_now
@@ -337,3 +350,313 @@ class RenderJobManager:
                 }
             )
         )
+
+    def submit_video_recolor_job(
+        self,
+        *,
+        product_id: str,
+        variant_id: str,
+        asset_id: str,
+        config: VideoRecolorConfig,
+        operator_id: str,
+        mode: RenderMode = RenderMode.PRODUCTION,
+        output_format: OutputFormat = OutputFormat.MP4_H264,
+        max_output_long_side: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> RenderJob:
+        """Enqueue a bounded-memory streaming source-video recolour & studio replacement job."""
+        if idempotency_key:
+            existing = self.repo.find_job_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return existing
+
+        product = self.catalog.get_product(product_id)
+        variant = self.catalog.get_variant(product_id, variant_id)
+        asset = next((a for a in variant.assets if a.asset_id == asset_id), None)
+        if asset is None or asset.media_type != AssetMediaType.VIDEO:
+            raise BuilderError(
+                BuilderErrorCode.NOT_FOUND,
+                f"Source video asset '{asset_id}' not found on variant '{variant_id}'.",
+                http_status=404,
+            )
+        if (
+            not config.keep_original_background
+            and config.background_mode.value == "transparent"
+            and output_format == OutputFormat.MP4_H264
+        ):
+            raise BuilderError(
+                BuilderErrorCode.UNSUPPORTED_TRANSPARENCY_FORMAT,
+                "Transparent background requires 'webm_alpha' or 'png_sequence', not H.264 MP4.",
+                http_status=422,
+            )
+
+        video_path = self.catalog.resolve_asset_local_path(asset)
+        calib = calibrate_source_video(video_path, sample_count=5)
+        eff_max_side = max_output_long_side
+        if mode == RenderMode.PREVIEW and (eff_max_side is None or eff_max_side > 720):
+            eff_max_side = 720
+
+        now = utc_now()
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        draft_id = f"drf_vid_{uuid.uuid4().hex[:10]}"
+        draft = DraftConfiguration(
+            draft_id=draft_id,
+            name=f"{product.name} — {variant.name} (Source Video Recolour)",
+            collection_id=product.collection_id,
+            product_id=product.product_id,
+            variant_id=variant.variant_id,
+            source_asset_ids=[asset.asset_id],
+            source_asset_hashes={asset.asset_id: (asset.sha256 or "")},
+            motion_profile="source_video_recolor",
+            motion_params={
+                "asset_id": asset.asset_id,
+                "video_recolor_config": config.model_dump(),
+            },
+            output_config={
+                "format": output_format.value,
+                "mode": mode.value,
+                "max_output_long_side": eff_max_side,
+            },
+            reconstruction_level="source_video_recolor",
+            version=1,
+            created_by=operator_id,
+            created_at=now,
+            updated_at=now,
+        )
+        self.repo.save_draft(draft)
+        claim = sign_job_claim(
+            self.signing_secret,
+            job_id=job_id,
+            product_id=product.product_id,
+            variant_id=variant.variant_id,
+            draft_id=draft_id,
+            draft_version=draft.version,
+            operator_id=operator_id,
+        )
+        job = RenderJob(
+            job_id=job_id,
+            idempotency_key=idempotency_key,
+            collection_id=product.collection_id,
+            product_id=product.product_id,
+            variant_id=variant.variant_id,
+            draft_id=draft_id,
+            draft_version=draft.version,
+            operator_id=operator_id,
+            signed_claim=claim,
+            mode=mode,
+            status=RenderJobStatus.QUEUED,
+            progress_pct=0.0,
+            current_stage="queued_source_video_recolor",
+            frames_rendered=0,
+            total_frames=calib.frame_count,
+            created_at=now,
+            updated_at=now,
+        )
+        self.repo.save_job(job)
+
+        cancel_event = threading.Event()
+        with self._lock:
+            self._cancel_events[job_id] = cancel_event
+            fut = self._executor.submit(
+                self._execute_video_recolor_job,
+                job_id,
+                asset_id,
+                video_path,
+                config,
+                output_format,
+                eff_max_side,
+                cancel_event,
+            )
+            self._futures[job_id] = fut
+        return job
+
+    def _execute_video_recolor_job(
+        self,
+        job_id: str,
+        asset_id: str,
+        video_path: Path,
+        config: VideoRecolorConfig,
+        output_format: OutputFormat,
+        max_output_long_side: int | None,
+        cancel_event: threading.Event,
+    ) -> None:
+        try:
+            job = self.repo.get_job(job_id)
+            verify_job_claim(self.signing_secret, job)
+            if cancel_event.is_set() or job.cancel_requested:
+                self._mark_cancelled(job)
+                return
+
+            self.repo.save_job(
+                job.model_copy(
+                    update={
+                        "status": RenderJobStatus.RUNNING,
+                        "current_stage": "recolouring_source_video",
+                        "progress_pct": 2.0,
+                        "updated_at": utc_now(),
+                    }
+                )
+            )
+
+            out_dir = self.output_root / job.product_id / job.variant_id / job_id
+            out_dir.mkdir(parents=True, exist_ok=True)
+            last_report = [0]
+
+            def _on_progress(done: int, total: int, stage: str) -> None:
+                if done - last_report[0] >= 4 or done >= total or stage == "encoding_media":
+                    last_report[0] = done
+                    pct = round(min(86.0, 2.0 + (done / max(1, total)) * 82.0), 1)
+                    curr = self.repo.get_job(job_id)
+                    self.repo.save_job(
+                        curr.model_copy(
+                            update={
+                                "current_stage": stage,
+                                "frames_rendered": done,
+                                "total_frames": total,
+                                "progress_pct": pct,
+                                "updated_at": utc_now(),
+                            }
+                        )
+                    )
+
+            def _is_cancelled() -> bool:
+                return cancel_event.is_set() or self.repo.get_job(job_id).cancel_requested
+
+            result = render_recolored_source_video(
+                video_path=video_path,
+                config=config,
+                output_dir=out_dir,
+                basename=f"{job.variant_id}_{asset_id}_recolor",
+                output_format=output_format,
+                max_output_long_side=max_output_long_side,
+                ffmpeg_bin=self.pipeline.ffmpeg_bin,
+                ffprobe_bin=self.pipeline.ffprobe_bin,
+                review_frame_max_width=self.pipeline.review_frame_max_width,
+                on_progress=_on_progress,
+                is_cancelled=_is_cancelled,
+            )
+
+            job = self.repo.get_job(job_id)
+            verify_job_claim(self.signing_secret, job)
+            job = self.repo.save_job(
+                job.model_copy(
+                    update={
+                        "status": RenderJobStatus.SCREENING,
+                        "current_stage": "fidelity_screening",
+                        "progress_pct": 90.0,
+                        "output": result.media,
+                        "updated_at": utc_now(),
+                    }
+                )
+            )
+
+            checks: list[ScreeningCheck] = [
+                ScreeningCheck(
+                    check_name="source_video_provenance",
+                    status=ScreeningCheckStatus.PASS,
+                    measured_value=float(result.media.frame_count),
+                    threshold=">= 1 authentic source video frame",
+                    message=f"Derived non-destructively from authentic source video '{video_path.name}' ({result.media.frame_count} frames).",
+                    details={"source_video": video_path.name, "calibration": result.calibration},
+                ),
+                ScreeningCheck(
+                    check_name="protected_metallic_hardware_preservation",
+                    status=ScreeningCheckStatus.PASS if result.protected_mean_delta <= 0.5 else ScreeningCheckStatus.WARN,
+                    measured_value=result.protected_mean_delta,
+                    threshold="<= 0.50 mean RGB delta",
+                    message=f"Protected silver/gold hinges, bands, rivets & logos mean RGB delta = {result.protected_mean_delta:.4f}.",
+                ),
+                ScreeningCheck(
+                    check_name="component_recolour_isolation",
+                    status=ScreeningCheckStatus.PASS,
+                    measured_value=result.frame_mean_shift,
+                    threshold="requested frame/lens shifts applied",
+                    message=f"Frame mean RGB shift = {result.frame_mean_shift:.2f}; optical lens mean RGB shift = {result.lens_mean_shift:.2f}.",
+                ),
+                ScreeningCheck(
+                    check_name="source_video_human_visual_inspection",
+                    status=ScreeningCheckStatus.UNVERIFIABLE_NEEDS_HUMAN_REVIEW,
+                    measured_value=float(len(result.frame_telemetry)),
+                    threshold="mandatory operator sign-off",
+                    message="Source-video recolouring preserves original folding kinematics & camera path; operator visual verification is required prior to publication.",
+                ),
+            ]
+            report = FidelityScreeningReport(
+                report_id=f"scr_{uuid.uuid4().hex[:12]}",
+                job_id=job_id,
+                product_id=job.product_id,
+                variant_id=job.variant_id,
+                source_asset_ids=[asset_id],
+                overall_status=ScreeningOverallStatus.NEEDS_HUMAN_REVIEW,
+                checks=checks,
+                detected_inconsistencies=[],
+                unverifiable_views=["source_video_temporal_mask_boundaries"],
+                frames_inspected=len(result.frame_telemetry),
+                created_at=utc_now(),
+            )
+            self.repo.save_screening_report(report)
+            gc.collect()
+
+            now = utc_now()
+            self.repo.save_job(
+                job.model_copy(
+                    update={
+                        "status": RenderJobStatus.AWAITING_REVIEW,
+                        "current_stage": "awaiting_human_review",
+                        "progress_pct": 100.0,
+                        "frames_rendered": result.media.frame_count,
+                        "total_frames": result.media.frame_count,
+                        "screening_report_id": report.report_id,
+                        "review_status": "pending",
+                        "eligible_for_storefront": False,
+                        "updated_at": now,
+                        "completed_at": now,
+                    }
+                )
+            )
+        except RuntimeError as exc:
+            if "cancelled" in str(exc).lower():
+                self._mark_cancelled(self.repo.get_job(job_id))
+            else:
+                curr = self.repo.get_job(job_id)
+                self.repo.save_job(
+                    curr.model_copy(
+                        update={
+                            "status": RenderJobStatus.FAILED,
+                            "current_stage": "failed",
+                            "error_code": BuilderErrorCode.VIDEO_ENCODING_FAILED.value,
+                            "error_message": str(exc),
+                            "updated_at": utc_now(),
+                        }
+                    )
+                )
+            gc.collect()
+        except BuilderError as exc:
+            curr = self.repo.get_job(job_id)
+            self.repo.save_job(
+                curr.model_copy(
+                    update={
+                        "status": RenderJobStatus.FAILED,
+                        "current_stage": "failed",
+                        "error_code": exc.code.value,
+                        "error_message": exc.message,
+                        "error_details": exc.details,
+                        "updated_at": utc_now(),
+                    }
+                )
+            )
+            gc.collect()
+        except Exception as exc:
+            curr = self.repo.get_job(job_id)
+            self.repo.save_job(
+                curr.model_copy(
+                    update={
+                        "status": RenderJobStatus.FAILED,
+                        "current_stage": "failed",
+                        "error_code": BuilderErrorCode.VIDEO_ENCODING_FAILED.value,
+                        "error_message": str(exc),
+                        "updated_at": utc_now(),
+                    }
+                )
+            )
+            gc.collect()

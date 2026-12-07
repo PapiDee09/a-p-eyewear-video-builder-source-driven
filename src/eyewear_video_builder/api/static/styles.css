@@ -360,3 +360,9 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   font-size: 12px;
   z-index: 200;
 }
+
+
+/* Respect HTML hidden state across the production workspace */
+[hidden] {
+    display: none !important;
+}
