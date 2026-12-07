@@ -13,6 +13,7 @@ from typing import Any
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
 from eyewear_video_builder.models.components import ComponentMaskBundle
 from eyewear_video_builder.models.customization import DraftConfiguration
+from eyewear_video_builder.models.presets import ProductionPreset, get_builtin_production_presets
 from eyewear_video_builder.models.render import RenderJob, RenderJobStatus
 from eyewear_video_builder.models.review import (
     FidelityScreeningReport,
@@ -111,8 +112,35 @@ class BuilderRepository:
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS production_presets (
+                preset_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                builtin INTEGER NOT NULL DEFAULT 0,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
+        self._conn.commit()
+        # Seed built-in reusable presets if absent
+        for preset in get_builtin_production_presets():
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO production_presets
+                    (preset_id, name, category, builtin, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    preset.preset_id,
+                    preset.name,
+                    preset.category,
+                    1,
+                    preset.model_dump_json(),
+                    preset.updated_at,
+                ),
+            )
         self._conn.commit()
 
     # --- Component Masks ---
@@ -525,6 +553,80 @@ class BuilderRepository:
                 (job_id,),
             ).fetchall()
         return [ReviewDecisionRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    # --- Reusable Production Presets ---
+
+    def list_presets(self) -> list[ProductionPreset]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM production_presets ORDER BY builtin DESC, category ASC, name ASC"
+            ).fetchall()
+        return [ProductionPreset.model_validate_json(r["payload_json"]) for r in rows]
+
+    def get_preset(self, preset_id: str) -> ProductionPreset:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM production_presets WHERE preset_id = ?",
+                (preset_id,),
+            ).fetchone()
+        if not row:
+            raise BuilderError(
+                BuilderErrorCode.NOT_FOUND,
+                f"Production preset '{preset_id}' not found.",
+                http_status=404,
+            )
+        return ProductionPreset.model_validate_json(row["payload_json"])
+
+    def save_preset(self, preset: ProductionPreset) -> ProductionPreset:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO production_presets
+                    (preset_id, name, category, builtin, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(preset_id) DO UPDATE SET
+                    name=excluded.name,
+                    category=excluded.category,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    preset.preset_id,
+                    preset.name,
+                    preset.category,
+                    1 if preset.builtin else 0,
+                    preset.model_dump_json(),
+                    preset.updated_at,
+                ),
+            )
+            self._conn.commit()
+        return preset
+
+    def duplicate_preset(self, preset_id: str, *, new_name: str | None = None) -> ProductionPreset:
+        orig = self.get_preset(preset_id)
+        now = utc_now()
+        copy = orig.model_copy(
+            update={
+                "preset_id": f"preset_{uuid.uuid4().hex[:10]}",
+                "name": new_name or f"{orig.name} (Copy)",
+                "builtin": False,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        return self.save_preset(copy)
+
+    def delete_preset(self, preset_id: str) -> None:
+        preset = self.get_preset(preset_id)
+        if preset.builtin:
+            raise BuilderError(
+                BuilderErrorCode.CONFLICT,
+                "Built-in presets cannot be deleted; duplicate and modify instead.",
+                http_status=409,
+            )
+        with self._lock:
+            self._conn.execute("DELETE FROM production_presets WHERE preset_id = ?", (preset_id,))
+            self._conn.commit()
 
     def verify_storefront_assignment_eligibility(
         self,

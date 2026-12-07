@@ -1,66 +1,82 @@
-# A&P — Eyewear Video Builder (Source-Driven Product Reconstruction & Motion Engine)
+# Eyewear Video Builder — Source-Driven Product Reconstruction & Production Engine (v2.0)
 
-A dedicated, local-first, source-driven product reconstruction, component customisation, mechanical motion, video rendering, and fidelity screening engine designed for the **A&P Foldables** eyewear collection and extensible to all future A&P collections.
+A reusable, local-first, source-driven eyewear product reconstruction, component customization, mechanical motion, video rendering, and independent fidelity screening engine — built for the **A&P Foldables** collection as its first authentic acceptance target and extensible to any eyewear brand or collection without editing Python source code.
 
-> **Architecture & Audit:** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-
----
-
-## Key Capabilities
-
-- **Dynamic Catalog Integration (Zero Hardcoding):** Connects dynamically via `HttpCatalogAdapter` (live A&P backend REST API) or `FilesystemCatalogAdapter` (local asset root). Never hardcodes product names, colours, URLs, or variant IDs.
-- **Authoritative Source Fidelity:** Source assets are opened read-only and SHA-256 verified. Original pixels are preserved; generic eyewear substitution and uncontrolled generative hallucination are never used.
-- **Reconstruction Readiness Gatekeeper (Levels A / B / C):**
-  - **Level A:** Source-preserving photographic compositing.
-  - **Level B:** Multi-view verified angle sequences.
-  - **Level C:** Verified 3D reconstruction (strictly locked until a verified 3D projection passes photographic validation).
-  - Unsupported motions (such as 360° rotation from a single photo or unverified folding) and fake 4K upscaling are transparently blocked.
-- **12-Region Eyewear Component Intelligence:** Independent segmentation, boundary protection, persistence, and manual polygon refinement for `front_frame`, `left_lens`, `right_lens`, `bridge`, `left_temple`, `right_temple`, `temple_tips`, `hinges`, `folding_joints`, `nose_pads`, `decorative_hardware`, and `logos_inscriptions`.
-- **Material-Preserving Temple Colour Editor:** Independent `both` / `left` / `right` editing with catalog swatches, custom HEX, and restore-original. Preserves glossy acetate specular highlights, matte grain, and metallic reflection ramps while protecting hinges, logos, and engravings.
-- **Physically-Informed Lens Colour Editor:** Optical Beer-Lambert transmission model supporting `clear`, `smoke_grey`, `black_tinted`, `brown_tinted`, `blue_tinted`, `green_tinted`, custom HEX, vertical gradient tinting, adjustable tint intensity, and light transmission (VLT) while preserving environmental reflections and frame boundaries.
-- **Foldables Rigid-Body Mechanical Motion:** Per-product verified kinematics (`left_hinge`, `right_hinge`, optional `bridge_joint` & `temple_mid_joints`, fold sequence order, unfolded & folded photographic references) maintaining rigid component geometry.
-- **15 Dynamic Motion Profiles & Configurable Studio Environment:** Pure studio white (`#FFFFFF`) default, pure black, neutral grey, transparent alpha, and custom solid colours, plus controlled lighting, shadows, reflections, camera distance, and focal length.
-- **Local-First Async Rendering & Native FFmpeg Encoding:** 720p draft previews, 1080p production output, native-only 4K UHD, 24/30/60 FPS, `1:1` / `9:16` / `16:9` / `4:5` aspect ratios, MP4 (`libx264`), WebM transparent (`libvpx-vp9`), and RGBA PNG sequence exports, with real progress tracking, cancellation, idempotency, and crash recovery.
-- **CV Product Fidelity Screening & Human Review Queue:** Objective OpenCV/NumPy/`ffprobe` validation (identity silhouette, protected logo/hinge delta, chromaticity accuracy, temporal flicker, mechanical invariants, background consistency, stream integrity) with mandatory human review (`Approve`, `Reject`, `Revise`, `Regenerate`) and strict product/variant ownership enforcement.
-- **3-Pane Administrative Workspace:** Left (Source & Assets), Centre (Live Preview, Before/After comparison, Timeline Scrubbing, Zoom, Component Mask Overlay & Refinement, Fullscreen), Right (Temple/Lens/Motion/Studio/Output Controls + Review Queue).
+> **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · **Product Package Format:** [docs/PRODUCT_PACKAGE_FORMAT.md](docs/PRODUCT_PACKAGE_FORMAT.md)
 
 ---
 
-## Quick Start
+## Core Capabilities (Phase II Complete)
+
+- **Reusable & Brand-Agnostic Ingestion (Zero Hardcoding):**
+  1. **Local Folder Import** (`--import-folder` CLI or Workspace UI) — non-destructively copies & SHA-256 checksums authentic photos, videos, masks, and optional 3D meshes.
+  2. **Portable Product Package ZIP Import/Export** (`POST /api/catalog/import/package`, `GET .../export-package`) with zip-slip protection.
+  3. **Optional Authenticated HTTP Catalog Adapter** (`EYB_CATALOG_MODE=http`) — standalone workspace launches with zero live backend required.
+- **Strictly Enforced Reconstruction Levels (A / B / C):**
+  - **Level A (`level_a_photographic`):** Source-preserving photographic compositing, component editing, studio presentation, macro detailing, and still exports.
+  - **Level B (`level_b_multiview`):** Multi-view registration & alignment validating angular coverage (>=315°, max gap <=45° for 360° turntable), duplicate image/angle detection, orientation/scale consistency, and cross-view identity.
+  - **Level C (`level_c_verified_3d`):** Modular 3D renderer interface (`SoftwareMesh3DRenderer` CPU glTF/GLB/OBJ engine + optional `BlenderHeadlessRenderer` with safe hardware probing). Strictly requires a cryptographic `VerificationReceipt3D` built from multi-angle 3D-to-photo comparisons — bare `verified_3d_projection=True` flags are rejected.
+- **Differentiated Mechanical Motion Engine (`foldables_kinematics.py`):**
+  - Explicitly distinguishes **Photographic Folding Approximation** from **Verified 3D Rigid-Body Mechanical Folding**.
+  - Supports left/right temple hinges, bridge folding, and mid-temple folding joints.
+  - Evaluates actual hinge attachment pixel/3D gap, temple length preservation, collision/intersection, floating components, and blend ghosting on every frame — zero hardcoded `hinge_attached=True` assertions.
+- **12-Region Material & Component Engine:**
+  - Independent and linked material-preserving editing for front frame, bridge, left/right temples, temple tips, and optical lenses (clear, smoke grey, black, brown, blue, green, custom HEX, vertical gradient, VLT) while strictly isolating untouched components and protected logos/hinges/hardware.
+- **Bounded-Memory Rendering for Limited Hardware (Intel Core i3 / 8 GB RAM):**
+  - Streams RGBA frames directly to FFmpeg without retaining full-resolution frame arrays in RAM.
+  - Hardware-aware worker cap (`max_workers=1` on <=4 cores or <=8 GB RAM), ROI-bounded studio compositing, lazy view loading, and strict usable-foreground native-only 4K validation.
+- **14 Portable Production Presets & Commercial Outputs:**
+  - Readiness-gated presets (Save / Duplicate / Modify / Import / Export) covering pure white/black/transparent/floating studios, reveals, close-ups, folding/unfolding, and verified turntables.
+  - Exports H.264 MP4, Transparent WebM (VP9 Alpha), RGBA PNG Sequences, and Commercial Still Images (PNG/JPG) at 720p / 1080p / Native-4K, 24/30/60 FPS, and `1:1` / `4:5` / `9:16` / `16:9`.
+- **Independent CV Fidelity Screening & Mandatory Human Review:**
+  - Independently re-probes and decodes output files on disk (`ffprobe` + OpenCV/PIL), validates component isolation, protected regions, geometry, temporal stability, mechanical joints, and angular coverage. Never auto-approves renders.
+
+---
+
+## Mac-Compatible Local Setup & Launch
 
 ### 1. Prerequisites
-- Python 3.11+
-- `ffmpeg` and `ffprobe` installed locally on `PATH`
+- **macOS (Intel or Apple Silicon)** or Linux with Python **3.11 or 3.12** (3.12 recommended on Intel Macs for prebuilt OpenCV/SciPy wheels)
+- `ffmpeg` and `ffprobe` on `PATH` (e.g. `brew install ffmpeg`)
+- *(Optional)* Headless Blender for Blender-backed Level C rendering (not required; CPU `SoftwareMesh3DRenderer` operates standalone when Blender Metal/GPU is unavailable)
 
-### 2. Install Dependencies
+### 2. Reproducible Dependency Installation
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-### 3. Connect Your A&P Catalog & Launch the Server
-
-**Live A&P Backend (HTTP mode):**
+### 3. Run Capability Diagnostics
 ```bash
-export EYB_CATALOG_MODE=http
-export EYB_AP_BACKEND_URL=https://admin.your-ap-backend.example/api
-export EYB_AP_BACKEND_TOKEN=your-service-token
-export EYB_OPERATOR_TOKEN=your-admin-operator-token
-export EYB_JOB_SIGNING_SECRET=your-hmac-secret
-.venv/bin/python -m eyewear_video_builder
+.venv/bin/python -m eyewear_video_builder --diagnostics
 ```
 
-**Local A&P Asset Directory (Filesystem mode):**
+### 4. Launch the Local Production Workspace
 ```bash
-export EYB_CATALOG_MODE=filesystem
-export EYB_CATALOG_ROOT=/path/to/your/ap-foldables-catalog
-.venv/bin/python -m eyewear_video_builder
+./scripts/launch_local.sh
+```
+Or directly via Python:
+```bash
+.venv/bin/python -m eyewear_video_builder --host 127.0.0.1 --port 8080
+```
+Open `http://127.0.0.1:8080` in your browser, click **+ Import** to import a local folder of eyewear photos (or a `.zip` product package), customize components/presets, render, inspect screening results, and approve manually.
+
+### 5. Optional: Generate Explicitly Labelled Synthetic Sample Package
+```bash
+.venv/bin/python scripts/generate_synthetic_sample_package.py outputs/synthetic_foldables_sample_package.zip
 ```
 
-Open `http://127.0.0.1:8080` for the Administrative Eyewear Video Builder workspace.
-
-### 4. Run Automated Regression Tests & Sample Render Verification
+### 6. Run Regression & Adversarial Suites + Sample Render Verification
 ```bash
 .venv/bin/pytest -v
 .venv/bin/python scripts/verify_sample_renders.py
 ```
+
+---
+
+## Known Limitations & Recovery
+
+- **Authentic Product Validation:** No authentic A&P Foldables photographs or CAD models are committed to this repository (nor should private product assets be committed to a public repo). Use the **+ Import** workflow to load authentic product assets locally.
+- **Photographic Folding vs. 3D Folding:** Without a verified Level C 3D asset, folding demonstrations run in **Photographic Approximation** mode and explicitly flag intermediate frames for human review.
+- **Headless Blender on Intel Iris Plus Macs:** Blender 4.5 LTS requires Metal GPU detection that may crash on older Intel MacBook Air hardware; the diagnostics probe detects this cleanly and uses the built-in CPU `SoftwareMesh3DRenderer` so Levels A, B, and C remain operational.
+- **Crash Recovery:** Any render job interrupted by power loss or process termination is automatically marked `interrupted` (`JOB_INTERRUPTED_RECOVERABLE`) on restart and can be safely resumed from the Review Queue via **Retry Recovery** without duplicating approved media.

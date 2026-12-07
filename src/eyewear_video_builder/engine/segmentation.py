@@ -393,7 +393,7 @@ class ComponentMaskManager:
         for comp, mask in masks.items():
             px = int((mask > 127).sum())
             mask_file = out_dir / f"{comp.value}.png"
-            Image.fromarray(mask, mode="L").save(mask_file)
+            cv2.imwrite(str(mask_file), mask, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             regions[comp] = ComponentRegionInfo(
                 component=comp,
                 present=px > 0,
@@ -492,7 +492,7 @@ class ComponentMaskManager:
         out_dir = self._bundle_dir(bundle.product_id, bundle.variant_id, bundle.source_asset_id, bundle.bundle_id)
         for comp, arr in masks.items():
             mask_file = out_dir / f"{comp.value}.png"
-            Image.fromarray(arr, mode="L").save(mask_file)
+            cv2.imwrite(str(mask_file), arr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             prev = bundle.regions.get(comp)
             px = int((arr > 127).sum())
             updated_regions[comp] = ComponentRegionInfo(

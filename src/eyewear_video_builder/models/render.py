@@ -1,4 +1,4 @@
-"""Rendering, output specification, and asynchronous job models (Sections 14, 15, 18, 19)."""
+"""Rendering, output specification, and asynchronous job models (Sections 08, 11, 14)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ class OutputFormat(str, Enum):
     MP4_H264 = "mp4"
     WEBM_VP9_ALPHA = "webm_alpha"
     PNG_SEQUENCE = "png_sequence"
+    STILL_PNG = "still_png"
+    STILL_JPG = "still_jpg"
 
 
 class RenderMode(str, Enum):
@@ -36,9 +38,13 @@ class OutputSpec(BaseModel):
     resolution: ResolutionPreset = ResolutionPreset.PRODUCTION_1080P
     aspect_ratio: AspectRatio = AspectRatio.LANDSCAPE_16_9
     fps: int = Field(default=30)
-    duration_seconds: float = Field(default=4.0, ge=1.0, le=30.0)
+    duration_seconds: float = Field(default=4.0, ge=0.0, le=30.0)
     format: OutputFormat = OutputFormat.MP4_H264
     mode: RenderMode = RenderMode.PRODUCTION
+    still_progress: float = Field(default=0.5, ge=0.0, le=1.0)
+
+    def is_still_image(self) -> bool:
+        return self.format in (OutputFormat.STILL_PNG, OutputFormat.STILL_JPG)
 
     def target_dimensions(self) -> tuple[int, int]:
         """Compute even pixel dimensions for resolution tier + aspect ratio."""
@@ -94,6 +100,13 @@ class RenderedMediaMetadata(BaseModel):
     native_resolution_verified: bool = True
     source_max_width: int = 0
     source_max_height: int = 0
+    usable_source_width: int = 0
+    usable_source_height: int = 0
+    reconstruction_level: str = ""
+    mechanical_motion_mode: str = ""
+    rendering_limitations: list[str] = Field(default_factory=list)
+    render_duration_seconds: float = 0.0
+    peak_rss_mb: float = 0.0
     preview_frames_dir: str | None = None
 
 

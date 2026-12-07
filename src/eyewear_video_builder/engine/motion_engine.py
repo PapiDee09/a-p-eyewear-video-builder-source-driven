@@ -1,4 +1,4 @@
-"""Product Video Motion Engine — all 15 dynamic source-driven profiles (Sections 06, 10, 11)."""
+"""Product Video Motion Engine — all 15 source-driven & verified-3D profiles (Sections 04, 05, 10)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,29 @@ from eyewear_video_builder.engine.foldables_kinematics import (
     FoldablesMechanicalEngine,
     MechanicalFrameTelemetry,
 )
+from eyewear_video_builder.engine.multiview import align_multiview_rgba
+from eyewear_video_builder.engine.renderer_3d import (
+    Eyewear3DRenderer,
+    Eyewear3DScene,
+    Pose3D,
+    SoftwareMesh3DRenderer,
+)
 from eyewear_video_builder.engine.studio import composite_in_studio
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
 from eyewear_video_builder.models.catalog import Product, SourceAsset, ViewAngle
 from eyewear_video_builder.models.components import EyewearComponent
-from eyewear_video_builder.models.customization import StudioEnvironmentConfig
-from eyewear_video_builder.models.motion import MotionProfile, ReadinessReport
+from eyewear_video_builder.models.customization import (
+    FrameColorConfig,
+    LensColorConfig,
+    StudioEnvironmentConfig,
+    TempleColorConfig,
+)
+from eyewear_video_builder.models.motion import (
+    MechanicalMotionMode,
+    MotionProfile,
+    ReadinessReport,
+    ReconstructionLevel,
+)
 
 
 def _smoothstep(t: float) -> float:
@@ -49,6 +66,46 @@ class MotionFrameResult:
     verifiable_against_source: bool
     mechanical_telemetry: MechanicalFrameTelemetry | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def required_view_angles_for_profile(profile: MotionProfile) -> set[ViewAngle] | None:
+    """Return subset of ViewAngles needed by a profile so single-view renders stay bounded in memory.
+
+    Returns None when multi-view/all views are required.
+    """
+    if profile == MotionProfile.STRAIGHT_FRONT_REVEAL:
+        return {ViewAngle.FRONT}
+    if profile == MotionProfile.LEFT_THREE_QUARTER_REVEAL:
+        return {ViewAngle.LEFT_THREE_QUARTER}
+    if profile == MotionProfile.RIGHT_THREE_QUARTER_REVEAL:
+        return {ViewAngle.RIGHT_THREE_QUARTER}
+    if profile == MotionProfile.SIDE_PROFILE_REVEAL:
+        return {ViewAngle.LEFT_SIDE, ViewAngle.RIGHT_SIDE}
+    if profile == MotionProfile.FOLDED_PRODUCT_REVEAL:
+        return {ViewAngle.FOLDED}
+    if profile in (MotionProfile.CONTROLLED_HORIZONTAL_ROTATION, MotionProfile.FULL_360_ROTATION):
+        return None
+    if profile in (MotionProfile.FOLDING_DEMONSTRATION, MotionProfile.UNFOLDING_DEMONSTRATION):
+        return {ViewAngle.FRONT, ViewAngle.FOLDED, ViewAngle.SEMI_FOLDED}
+    return None
+
+
+def max_zoom_for_profile(profile: MotionProfile) -> float:
+    """Return peak camera zoom factor for native-resolution validation."""
+    zoom_map = {
+        MotionProfile.STRAIGHT_FRONT_REVEAL: 1.04,
+        MotionProfile.LEFT_THREE_QUARTER_REVEAL: 1.05,
+        MotionProfile.RIGHT_THREE_QUARTER_REVEAL: 1.05,
+        MotionProfile.SIDE_PROFILE_REVEAL: 1.06,
+        MotionProfile.FOLDED_PRODUCT_REVEAL: 1.06,
+        MotionProfile.LENS_CLOSEUP: 1.53,
+        MotionProfile.TEMPLE_CLOSEUP: 1.50,
+        MotionProfile.HINGE_CLOSEUP: 1.60,
+        MotionProfile.CINEMATIC_MACRO_MOVEMENT: 1.44,
+        MotionProfile.FLOATING_PRODUCT_PRESENTATION: 1.0,
+        MotionProfile.STATIC_CAMERA_MOVEMENT: 1.05,
+    }
+    return zoom_map.get(profile, 1.0)
 
 
 def _pick_view(
@@ -121,11 +178,27 @@ def render_motion_frame(
     readiness: ReadinessReport,
     prepared_assets: dict[str, PreparedViewAsset],
     studio: StudioEnvironmentConfig,
+    verified_3d_scene: Eyewear3DScene | None = None,
+    renderer_3d: Eyewear3DRenderer | None = None,
+    temple_colors: TempleColorConfig | None = None,
+    lens_colors: LensColorConfig | None = None,
+    frame_colors: FrameColorConfig | None = None,
 ) -> MotionFrameResult:
-    """Dynamically synthesize frame `frame_index` for `profile` from verified source assets."""
+    """Dynamically synthesize frame `frame_index` for `profile` from verified source assets or verified 3D."""
     assert_motion_supported(readiness, profile)
     t = frame_index / float(max(1, total_frames - 1)) if total_frames > 1 else 0.0
     eased = _ease_in_out_sine(t)
+    frame_hex = (
+        frame_colors.front_frame.hex_code
+        if (frame_colors is not None and frame_colors.front_frame.enabled and frame_colors.front_frame.hex_code)
+        else None
+    )
+    use_3d = (
+        readiness.supported_level == ReconstructionLevel.LEVEL_C_VERIFIED_3D
+        and verified_3d_scene is not None
+    )
+    active_3d_renderer = renderer_3d or SoftwareMesh3DRenderer()
+    verified_3d_asset_id = str(readiness.evidence.get("verified_3d_asset_id") or "verified_3d")
 
     if profile == MotionProfile.STRAIGHT_FRONT_REVEAL:
         view = _pick_view(prepared_assets, (ViewAngle.FRONT,))
@@ -172,6 +245,33 @@ def render_motion_frame(
         return MotionFrameResult(frame_index, frame, view.asset.asset_id, view.asset.view_angle.value, True)
 
     if profile in (MotionProfile.CONTROLLED_HORIZONTAL_ROTATION, MotionProfile.FULL_360_ROTATION):
+        # Level C genuine 3D orbital camera rotation when evidence-verified 3D scene is present
+        if use_3d and verified_3d_scene is not None:
+            yaw = (t * 360.0) if profile == MotionProfile.FULL_360_ROTATION else (-55.0 + 110.0 * eased)
+            res3d = active_3d_renderer.render_scene(
+                verified_3d_scene,
+                width=canvas_w,
+                height=canvas_h,
+                pose=Pose3D(yaw_deg=yaw, pitch_deg=6.0),
+                studio=studio,
+                temple_colors=temple_colors,
+                lens_colors=lens_colors,
+                frame_hex=frame_hex,
+            )
+            frame = composite_in_studio(res3d.frame_rgba, canvas_w, canvas_h, studio, zoom=1.0)
+            return MotionFrameResult(
+                frame_index,
+                frame,
+                verified_3d_asset_id,
+                f"3d_yaw_{round(yaw, 1)}",
+                verifiable_against_source=True,
+                metadata={
+                    "reconstruction_level": ReconstructionLevel.LEVEL_C_VERIFIED_3D.value,
+                    "renderer_backend": res3d.renderer_backend,
+                    "yaw_deg": round(yaw, 2),
+                },
+            )
+
         seq = _ordered_multiview_sequence(prepared_assets)
         if len(seq) < 2:
             raise BuilderError(
@@ -179,7 +279,6 @@ def render_motion_frame(
                 "Horizontal rotation requires at least 2 verified multi-view photographs.",
                 http_status=422,
             )
-        # Traverse verified camera views cleanly without geometric distortion
         if profile == MotionProfile.FULL_360_ROTATION:
             pos = t * len(seq)
             idx0 = int(math.floor(pos)) % len(seq)
@@ -192,16 +291,18 @@ def render_motion_frame(
             frac = _smoothstep(pos - idx0)
 
         v0, v1 = seq[idx0], seq[idx1]
-        f0 = composite_in_studio(v0.customized_rgba, canvas_w, canvas_h, studio, zoom=1.0)
+        # Register multi-view frames to consistent scale & vertical alignment before studio compositing
+        v0_aligned = align_multiview_rgba(v0.customized_rgba, canvas_size=(canvas_w, canvas_h))
+        f0 = composite_in_studio(v0_aligned, canvas_w, canvas_h, studio, zoom=1.0)
         if idx0 == idx1 or frac < 0.02:
             return MotionFrameResult(frame_index, f0, v0.asset.asset_id, v0.asset.view_angle.value, True)
-        f1 = composite_in_studio(v1.customized_rgba, canvas_w, canvas_h, studio, zoom=1.0)
+        v1_aligned = align_multiview_rgba(v1.customized_rgba, canvas_size=(canvas_w, canvas_h))
+        f1 = composite_in_studio(v1_aligned, canvas_w, canvas_h, studio, zoom=1.0)
         blended = np.clip(
-            np.round(f0.astype(np.float32) * (1.0 - frac) + f1.astype(np.float32) * frac),
+            f0.astype(np.float32) * (1.0 - frac) + f1.astype(np.float32) * frac + 0.5,
             0,
             255,
         ).astype(np.uint8)
-        # Transition frames between discrete multi-view angles are flagged as interpolated for screening transparency
         exact_view = frac < 0.12 or frac > 0.88
         chosen = v0 if frac <= 0.5 else v1
         return MotionFrameResult(
@@ -279,6 +380,37 @@ def render_motion_frame(
                 http_status=422,
             )
         mech = FoldablesMechanicalEngine(spec)
+        reverse_unfold = profile == MotionProfile.UNFOLDING_DEMONSTRATION
+
+        # Mode 1: Genuine Verified 3D Rigid-Body Mechanical Folding (Level C)
+        if use_3d and verified_3d_scene is not None and readiness.mechanical_motion_mode == MechanicalMotionMode.VERIFIED_3D_RIGID_BODY:
+            synth_rgba, telemetry = mech.synthesize_3d_fold_frame(
+                scene=verified_3d_scene,
+                renderer=active_3d_renderer,
+                width=canvas_w,
+                height=canvas_h,
+                progress=t,
+                studio=studio,
+                temple_colors=temple_colors,
+                lens_colors=lens_colors,
+                frame_hex=frame_hex,
+                reverse_unfold=reverse_unfold,
+            )
+            frame = composite_in_studio(synth_rgba, canvas_w, canvas_h, studio, zoom=1.0)
+            return MotionFrameResult(
+                frame_index,
+                frame,
+                verified_3d_asset_id,
+                "verified_3d_mechanical_fold",
+                verifiable_against_source=True,
+                mechanical_telemetry=telemetry,
+                metadata={
+                    "mechanical_motion_mode": MechanicalMotionMode.VERIFIED_3D_RIGID_BODY.value,
+                    "renderer_backend": active_3d_renderer.backend_name,
+                },
+            )
+
+        # Mode 2: Source-Driven Photographic Folding Approximation (Explicitly disclosed)
         unfolded_view = prepared_assets.get(spec.unfolded_asset_id or "")
         folded_view = prepared_assets.get(spec.folded_asset_id or "")
         if unfolded_view is None or folded_view is None:
@@ -287,7 +419,6 @@ def render_motion_frame(
                 "Required unfolded and folded source assets could not be loaded for this variant.",
                 http_status=422,
             )
-        reverse_unfold = profile == MotionProfile.UNFOLDING_DEMONSTRATION
         synth_rgba, telemetry = mech.synthesize_fold_frame(
             unfolded_view.customized_rgba,
             unfolded_view.masks,
@@ -296,7 +427,8 @@ def render_motion_frame(
             reverse_unfold=reverse_unfold,
         )
         frame = composite_in_studio(synth_rgba, canvas_w, canvas_h, studio, zoom=1.0)
-        # Start and end frames correspond directly to verified unfolded/folded photographs
+        # Only terminal frames correspond directly to verified unfolded/folded photographs;
+        # intermediate approximation frames remain transparently flagged for human review.
         verifiable = telemetry.progress <= 0.05 or telemetry.progress >= 0.95
         ref_id = unfolded_view.asset.asset_id if telemetry.progress < 0.5 else folded_view.asset.asset_id
         ref_angle = unfolded_view.asset.view_angle.value if telemetry.progress < 0.5 else folded_view.asset.view_angle.value
@@ -307,6 +439,7 @@ def render_motion_frame(
             ref_angle,
             verifiable_against_source=verifiable,
             mechanical_telemetry=telemetry,
+            metadata={"mechanical_motion_mode": MechanicalMotionMode.PHOTOGRAPHIC_APPROXIMATION.value},
         )
 
     if profile == MotionProfile.CINEMATIC_MACRO_MOVEMENT:

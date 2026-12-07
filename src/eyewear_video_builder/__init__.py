@@ -1,4 +1,4 @@
-"""A&P Eyewear Video Builder — Source-Driven Product Reconstruction & Motion Engine."""
+"""Eyewear Video Builder — Source-Driven Product Reconstruction, Customization & Motion Engine."""
 
-__version__ = "1.0.0"
-ENGINE_VERSION = "1.0.0"
+__version__ = "2.0.0"
+ENGINE_VERSION = "2.0.0"

@@ -1,4 +1,4 @@
-"""Dynamic filesystem catalog adapter (reads live manifest/files without hardcoding)."""
+"""Dynamic filesystem catalog adapter (supports catalog.json, collections/*.json, and imported packages)."""
 
 from __future__ import annotations
 
@@ -22,9 +22,11 @@ from eyewear_video_builder.models.catalog import (
 class FilesystemCatalogAdapter(CatalogAdapter):
     """Loads collections, products, variants, and source assets dynamically from a root directory.
 
-    Expected structure under `catalog_root`:
-      - `catalog.json` (or per-collection manifests under `collections/*.json`)
-    Reloaded dynamically on read so newly added products/variants are immediately available.
+    Supports:
+      - `catalog.json`
+      - `collections/*.json`
+      - `packages/*/product_package.json` (imported reusable product packages)
+    Reloaded dynamically on read so newly imported products/variants are immediately available.
     """
 
     def __init__(self, catalog_root: Path | None) -> None:
@@ -37,23 +39,59 @@ class FilesystemCatalogAdapter(CatalogAdapter):
         if self._root is None or not self._root.exists():
             return {"collections": [], "products": []}
 
+        collections_by_id: dict[str, dict[str, Any]] = {}
+        products_by_id: dict[str, dict[str, Any]] = {}
+
         manifest_path = self._root / "catalog.json"
         if manifest_path.is_file():
             with manifest_path.open("r", encoding="utf-8") as fh:
-                return json.load(fh)
+                doc = json.load(fh)
+            for col in doc.get("collections", []):
+                collections_by_id[col["collection_id"]] = col
+            for prod in doc.get("products", []):
+                products_by_id[prod["product_id"]] = prod
 
-        collections: list[dict[str, Any]] = []
-        products: list[dict[str, Any]] = []
         col_dir = self._root / "collections"
         if col_dir.is_dir():
             for path in sorted(col_dir.glob("*.json")):
                 with path.open("r", encoding="utf-8") as fh:
                     doc = json.load(fh)
                 if "collection" in doc:
-                    collections.append(doc["collection"])
+                    col = doc["collection"]
+                    collections_by_id[col["collection_id"]] = col
                 if "products" in doc:
-                    products.extend(doc["products"])
-        return {"collections": collections, "products": products}
+                    for prod in doc["products"]:
+                        products_by_id[prod["product_id"]] = prod
+
+        # Dynamically merge imported reusable product packages
+        pkg_dir = self._root / "packages"
+        if pkg_dir.is_dir():
+            for path in sorted(pkg_dir.glob("*/product_package.json")):
+                try:
+                    with path.open("r", encoding="utf-8") as fh:
+                        pkg = json.load(fh)
+                except Exception:
+                    continue
+                col = pkg.get("collection")
+                if isinstance(col, dict) and "collection_id" in col:
+                    collections_by_id.setdefault(col["collection_id"], col)
+                prod = pkg.get("product")
+                if isinstance(prod, dict) and "product_id" in prod:
+                    pid = prod["product_id"]
+                    if pid in products_by_id:
+                        existing_vars = {v["variant_id"]: v for v in products_by_id[pid].get("variants", [])}
+                        for v in prod.get("variants", []):
+                            existing_vars[v["variant_id"]] = v
+                        merged = dict(products_by_id[pid])
+                        merged["variants"] = list(existing_vars.values())
+                        products_by_id[pid] = merged
+                    else:
+                        products_by_id[pid] = prod
+
+        return {
+            "collections": list(collections_by_id.values()),
+            "products": list(products_by_id.values()),
+        }
 
     def _hydrate_asset(self, raw_asset: dict[str, Any]) -> SourceAsset:
         asset = SourceAsset.model_validate(raw_asset)
@@ -62,7 +100,8 @@ class FilesystemCatalogAdapter(CatalogAdapter):
             sha = compute_file_sha256(local_path)
             width = asset.width
             height = asset.height
-            if asset.media_type == AssetMediaType.IMAGE and (width is None or height is None):
+            # Always verify actual pixel dimensions on disk rather than trusting declared metadata blindly
+            if asset.media_type == AssetMediaType.IMAGE:
                 try:
                     with Image.open(local_path) as img:
                         width, height = img.size

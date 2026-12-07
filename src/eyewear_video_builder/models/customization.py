@@ -1,4 +1,4 @@
-"""Non-destructive temple, lens, studio, and draft configuration models (Sections 07, 08, 09, 12)."""
+"""Non-destructive frame, temple, lens, studio, and draft configuration models (Sections 06, 09)."""
 
 from __future__ import annotations
 
@@ -20,12 +20,25 @@ class TempleMaterialMode(str, Enum):
 
 
 class SingleTempleColor(BaseModel):
-    enabled: bool = False  # False => preserve original temple pixels untouched
+    enabled: bool = False  # False => preserve original component pixels untouched
     hex_code: str | None = Field(default=None, pattern=HEX_PATTERN)
     approved_color_id: str | None = None
     material_mode: TempleMaterialMode = TempleMaterialMode.AUTO
     specular_preservation: float = Field(default=0.88, ge=0.0, le=1.0)
     texture_preservation: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
+class FrameColorConfig(BaseModel):
+    """Material-preserving editing for front frame, bridge, and temple tips (independent or linked)."""
+
+    front_frame: SingleTempleColor = Field(default_factory=SingleTempleColor)
+    bridge_linked_to_frame: bool = True
+    bridge: SingleTempleColor = Field(default_factory=SingleTempleColor)
+    temple_tips_linked_to_temples: bool = False
+    temple_tips: SingleTempleColor = Field(default_factory=SingleTempleColor)
+
+    def effective_bridge(self) -> SingleTempleColor:
+        return self.front_frame if self.bridge_linked_to_frame else self.bridge
 
 
 class TempleColorConfig(BaseModel):
@@ -154,6 +167,7 @@ class DraftConfiguration(BaseModel):
     source_asset_ids: list[str]
     source_asset_hashes: dict[str, str] = Field(default_factory=dict)
     mask_bundle_ids: dict[str, str] = Field(default_factory=dict)
+    frame_colors: FrameColorConfig = Field(default_factory=FrameColorConfig)
     temple_colors: TempleColorConfig = Field(default_factory=TempleColorConfig)
     lens_colors: LensColorConfig = Field(default_factory=LensColorConfig)
     studio: StudioEnvironmentConfig = Field(default_factory=StudioEnvironmentConfig)
@@ -161,7 +175,7 @@ class DraftConfiguration(BaseModel):
     motion_params: dict[str, Any] = Field(default_factory=dict)
     output_config: dict[str, Any] = Field(default_factory=dict)
     reconstruction_level: str = "level_a_photographic"
-    engine_version: str = "1.0.0"
+    engine_version: str = "2.0.0"
     version: int = 1
     status: DraftStatus = DraftStatus.DRAFT
     created_by: str = "operator"

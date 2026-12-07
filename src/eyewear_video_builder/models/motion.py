@@ -1,4 +1,4 @@
-"""Motion profiles, reconstruction levels, and Foldables mechanical kinematics models (Sections 06, 10, 11)."""
+"""Motion profiles, reconstruction levels, and Foldables mechanical kinematics models (Sections 04, 05)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,14 @@ class ReconstructionLevel(str, Enum):
     LEVEL_A_PHOTOGRAPHIC = "level_a_photographic"
     LEVEL_B_MULTIVIEW = "level_b_multiview"
     LEVEL_C_VERIFIED_3D = "level_c_verified_3d"
+
+
+class MechanicalMotionMode(str, Enum):
+    """Explicitly differentiates 2D photographic folding approximation from verified 3D rigid-body folding."""
+
+    UNSUPPORTED = "unsupported"
+    PHOTOGRAPHIC_APPROXIMATION = "photographic_approximation"
+    VERIFIED_3D_RIGID_BODY = "verified_3d_rigid_body"
 
 
 class MotionProfile(str, Enum):
@@ -37,15 +45,18 @@ class HingeJointSpec(BaseModel):
     joint_id: str
     pivot_norm_x: float = Field(ge=0.0, le=1.0)
     pivot_norm_y: float = Field(ge=0.0, le=1.0)
+    pivot_3d_xyz: tuple[float, float, float] | None = None
     axis: str = Field(default="vertical_inward")  # vertical_inward | bridge_vertical | temple_mid_hinge
+    axis_3d_xyz: tuple[float, float, float] | None = None
     min_angle_deg: float = Field(default=0.0, ge=0.0, le=180.0)
     max_angle_deg: float = Field(default=90.0, ge=5.0, le=180.0)
     fold_direction: str = Field(default="inward")  # inward | downward
     fold_order: int = Field(default=1, ge=1, le=6)
+    side: str = Field(default="center")  # left | right | center
 
 
 class FoldablesKinematicsSpec(BaseModel):
-    """Per-product verified mechanical folding kinematics (Section 11)."""
+    """Per-product verified mechanical folding kinematics (Section 05)."""
 
     product_id: str
     mechanism_type: str  # e.g. "classic_temple_fold", "bridge_and_temple_compact_fold", "mid_temple_fold"
@@ -81,6 +92,7 @@ class MotionEligibility(BaseModel):
     required_level: ReconstructionLevel
     reason: str = ""
     missing_requirements: list[str] = Field(default_factory=list)
+    motion_mode_disclosure: str = ""
 
 
 class ReadinessReport(BaseModel):
@@ -91,8 +103,11 @@ class ReadinessReport(BaseModel):
     missing_recommended_views: list[str] = Field(default_factory=list)
     max_native_width: int = 0
     max_native_height: int = 0
+    usable_native_width: int = 0
+    usable_native_height: int = 0
     supports_4k_native: bool = False
     folding_kinematics_verified: bool = False
+    mechanical_motion_mode: MechanicalMotionMode = MechanicalMotionMode.UNSUPPORTED
     folding_missing_requirements: list[str] = Field(default_factory=list)
     motion_eligibility: list[MotionEligibility] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

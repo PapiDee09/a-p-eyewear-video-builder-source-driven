@@ -1,15 +1,20 @@
-"""FastAPI Backend for the A&P Eyewear Video Builder (Sections 03, 05, 09, 13, 14, 17, 18)."""
+"""FastAPI Backend for the Eyewear Video Builder — Production Workspace, Package Import & Presets."""
 
 from __future__ import annotations
 
 import base64
 import io
+import json
+import os
+import platform
+import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi import Depends, FastAPI, File, Header, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -19,10 +24,21 @@ from eyewear_video_builder import ENGINE_VERSION
 from eyewear_video_builder.catalog.base import CatalogAdapter
 from eyewear_video_builder.catalog.filesystem_adapter import FilesystemCatalogAdapter
 from eyewear_video_builder.catalog.http_adapter import HttpCatalogAdapter
+from eyewear_video_builder.catalog.package_importer import (
+    MINIMUM_ASSET_REQUIREMENTS,
+    export_product_package_zip,
+    import_local_folder,
+    import_product_package_zip,
+)
 from eyewear_video_builder.catalog.readiness import evaluate_readiness
-from eyewear_video_builder.config import BuilderSettings
+from eyewear_video_builder.config import BuilderSettings, detect_system_memory_gb, recommended_max_workers
 from eyewear_video_builder.engine.encoder import check_ffmpeg_available
-from eyewear_video_builder.engine.pipeline import EyewearRenderPipeline
+from eyewear_video_builder.engine.pipeline import EyewearRenderPipeline, _current_peak_rss_mb
+from eyewear_video_builder.engine.renderer_3d import (
+    SoftwareMesh3DRenderer,
+    diagnose_3d_renderers,
+    verify_3d_model_against_photos,
+)
 from eyewear_video_builder.engine.segmentation import ComponentMaskManager, load_rgba_image
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
 from eyewear_video_builder.jobs.worker import RenderJobManager
@@ -30,11 +46,16 @@ from eyewear_video_builder.models.catalog import AssetMediaType, ViewAngle
 from eyewear_video_builder.models.components import EyewearComponent
 from eyewear_video_builder.models.customization import (
     DraftConfiguration,
+    FrameColorConfig,
     LensColorConfig,
     StudioEnvironmentConfig,
     TempleColorConfig,
 )
 from eyewear_video_builder.models.motion import MotionProfile
+from eyewear_video_builder.models.presets import (
+    ProductionPreset,
+    evaluate_preset_against_readiness,
+)
 from eyewear_video_builder.models.render import OutputSpec, RenderMode
 from eyewear_video_builder.models.review import ReviewAction, ReviewDecisionRequest
 from eyewear_video_builder.security.auth import verify_operator_token
@@ -58,13 +79,14 @@ COMPONENT_PALETTE: dict[EyewearComponent, tuple[int, int, int]] = {
 
 def _png_bytes(rgba: np.ndarray) -> bytes:
     buf = io.BytesIO()
-    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 
 class PreviewFrameRequest(BaseModel):
     product_id: str
     variant_id: str
+    frame_colors: FrameColorConfig = Field(default_factory=FrameColorConfig)
     temple_colors: TempleColorConfig = Field(default_factory=TempleColorConfig)
     lens_colors: LensColorConfig = Field(default_factory=LensColorConfig)
     studio: StudioEnvironmentConfig = Field(default_factory=StudioEnvironmentConfig)
@@ -86,6 +108,7 @@ class DraftCreateRequest(BaseModel):
     collection_id: str
     product_id: str
     variant_id: str
+    frame_colors: FrameColorConfig = Field(default_factory=FrameColorConfig)
     temple_colors: TempleColorConfig = Field(default_factory=TempleColorConfig)
     lens_colors: LensColorConfig = Field(default_factory=LensColorConfig)
     studio: StudioEnvironmentConfig = Field(default_factory=StudioEnvironmentConfig)
@@ -96,6 +119,7 @@ class DraftCreateRequest(BaseModel):
 
 class DraftUpdateRequest(BaseModel):
     name: str | None = None
+    frame_colors: FrameColorConfig | None = None
     temple_colors: TempleColorConfig | None = None
     lens_colors: LensColorConfig | None = None
     studio: StudioEnvironmentConfig | None = None
@@ -109,6 +133,32 @@ class JobSubmitRequest(BaseModel):
     mode: RenderMode = RenderMode.PRODUCTION
     idempotency_key: str | None = None
     output_override: OutputSpec | None = None
+
+
+class FolderImportRequest(BaseModel):
+    source_folder: str
+    brand_name: str = ""
+    collection_name: str = "Imported Eyewear"
+    product_name: str | None = None
+    variant_name: str = "Default Variant"
+    sku: str | None = None
+    is_foldable: bool = False
+    frame_material: str = "acetate"
+    lens_material: str = "optical_glass"
+    physical_dimensions_mm: dict[str, float] = Field(default_factory=dict)
+    is_synthetic_fixture: bool = False
+    provenance_note: str = ""
+
+
+class PresetCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    category: str = "custom"
+    motion_profile: MotionProfile
+    studio: StudioEnvironmentConfig = Field(default_factory=StudioEnvironmentConfig)
+    output_spec: OutputSpec = Field(default_factory=OutputSpec)
+    camera_trajectory: dict[str, Any] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
 
 
 class BuilderAppState:
@@ -138,6 +188,8 @@ def create_app(
     cfg = settings or BuilderSettings.from_env()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.catalog_root is not None:
+        cfg.catalog_root.mkdir(parents=True, exist_ok=True)
 
     if catalog is None:
         if cfg.catalog_mode == "http" and cfg.ap_backend_url:
@@ -156,6 +208,8 @@ def create_app(
         mask_manager,
         ffmpeg_bin=cfg.ffmpeg_bin,
         ffprobe_bin=cfg.ffprobe_bin,
+        blender_bin=cfg.blender_bin,
+        review_frame_max_width=cfg.review_frame_max_width,
     )
     job_manager = RenderJobManager(
         catalog=catalog,
@@ -174,7 +228,7 @@ def create_app(
         job_manager=job_manager,
     )
 
-    app = FastAPI(title="A&P Eyewear Video Builder", version=ENGINE_VERSION)
+    app = FastAPI(title="Eyewear Video Builder", version=ENGINE_VERSION)
     app.state.builder = state
 
     @app.exception_handler(BuilderError)
@@ -184,7 +238,18 @@ def create_app(
     def require_operator(authorization: str | None = Header(default=None)) -> str:
         return verify_operator_token(state.settings.operator_api_token, authorization)
 
-    # --- Health ---
+    def _require_writable_catalog_root() -> Path:
+        root = state.catalog.source_root_path() or state.settings.catalog_root
+        if root is None:
+            raise BuilderError(
+                BuilderErrorCode.CATALOG_UNAVAILABLE,
+                "Local catalog root is not configured for product import.",
+                http_status=400,
+            )
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    # --- Health & Diagnostics ---
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         ffmpeg_ok = True
@@ -200,10 +265,116 @@ def create_app(
             "catalog_mode": cfg.catalog_mode,
             "ffmpeg_available": ffmpeg_ok,
             "ffmpeg_error": ffmpeg_err,
+            "max_workers": cfg.max_workers,
             "recovered_interrupted_jobs": [j.job_id for j in state.job_manager.recovered_jobs],
         }
 
-    # --- Dynamic Catalog Routes ---
+    @app.get("/api/diagnostics")
+    def diagnostics(_op: str = Depends(require_operator)) -> dict[str, Any]:
+        ffmpeg_ok = True
+        ffmpeg_err = None
+        try:
+            check_ffmpeg_available(cfg.ffmpeg_bin, cfg.ffprobe_bin)
+        except BuilderError as exc:
+            ffmpeg_ok = False
+            ffmpeg_err = exc.message
+        return {
+            "engine_version": ENGINE_VERSION,
+            "platform": platform.platform(),
+            "python_version": sys.version.split()[0],
+            "cpu_count": os.cpu_count() or 1,
+            "system_memory_gb": round(detect_system_memory_gb(), 2),
+            "peak_rss_mb": _current_peak_rss_mb(),
+            "recommended_max_workers": recommended_max_workers(),
+            "configured_max_workers": cfg.max_workers,
+            "catalog_mode": cfg.catalog_mode,
+            "catalog_root": str(cfg.catalog_root) if cfg.catalog_root else None,
+            "ffmpeg_available": ffmpeg_ok,
+            "ffmpeg_error": ffmpeg_err,
+            "renderers_3d": diagnose_3d_renderers(cfg.blender_bin),
+            "minimum_asset_requirements": MINIMUM_ASSET_REQUIREMENTS,
+        }
+
+    # --- Dynamic Catalog & Reusable Product Import ---
+    @app.get("/api/catalog/minimum-requirements")
+    def get_minimum_asset_requirements(_op: str = Depends(require_operator)) -> dict[str, Any]:
+        return {"requirements": MINIMUM_ASSET_REQUIREMENTS}
+
+    @app.post("/api/catalog/import/folder")
+    def import_from_folder(req: FolderImportRequest, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        root = _require_writable_catalog_root()
+        manifest = import_local_folder(
+            source_folder=Path(req.source_folder),
+            catalog_root=root,
+            brand_name=req.brand_name,
+            collection_name=req.collection_name,
+            product_name=req.product_name,
+            variant_name=req.variant_name,
+            sku=req.sku,
+            is_foldable=req.is_foldable,
+            frame_material=req.frame_material,
+            lens_material=req.lens_material,
+            physical_dimensions_mm=req.physical_dimensions_mm,
+            is_synthetic_fixture=req.is_synthetic_fixture,
+            provenance_note=req.provenance_note,
+        )
+        prod = state.catalog.get_product(manifest.product.product_id)
+        var = prod.variants[0]
+        readiness = evaluate_readiness(prod, var, catalog=state.catalog)
+        return {"package": manifest.model_dump(), "readiness": readiness.model_dump()}
+
+    @app.post("/api/catalog/import/package")
+    async def import_from_package_zip(
+        file: UploadFile = File(...),
+        _op: str = Depends(require_operator),
+    ) -> dict[str, Any]:
+        root = _require_writable_catalog_root()
+        if not file.filename or not file.filename.lower().endswith(".zip"):
+            raise BuilderError(
+                BuilderErrorCode.MISSING_PRODUCT_ASSETS,
+                "Product package upload must be a .zip archive.",
+                http_status=400,
+            )
+        with tempfile.TemporaryDirectory(prefix="eyb_upload_") as td:
+            tmp_zip = Path(td) / Path(file.filename).name
+            content = await file.read()
+            tmp_zip.write_bytes(content)
+            manifest = import_product_package_zip(tmp_zip, root)
+        prod = state.catalog.get_product(manifest.product.product_id)
+        var = prod.variants[0]
+        readiness = evaluate_readiness(prod, var, catalog=state.catalog)
+        return {"package": manifest.model_dump(), "readiness": readiness.model_dump()}
+
+    @app.get("/api/products/{product_id}/variants/{variant_id}/export-package")
+    def export_variant_package(
+        product_id: str,
+        variant_id: str,
+        _op: str = Depends(require_operator),
+    ) -> FileResponse:
+        product = state.catalog.get_product(product_id)
+        variant = state.catalog.get_variant(product_id, variant_id)
+        cols = state.catalog.list_collections()
+        collection = next((c for c in cols if c.collection_id == product.collection_id), None)
+        if collection is None:
+            from eyewear_video_builder.models.catalog import Collection
+
+            collection = Collection(
+                collection_id=product.collection_id,
+                name=product.collection_id,
+                slug=product.collection_id,
+                is_foldable_collection=product.is_foldable,
+            )
+        export_dir = cfg.data_dir / "exports"
+        zip_path = export_dir / f"{product_id}_{variant_id}_package.zip"
+        export_product_package_zip(
+            collection=collection,
+            product=product,
+            variant=variant,
+            resolve_asset_path=state.catalog.resolve_asset_local_path,
+            output_zip_path=zip_path,
+        )
+        return FileResponse(path=str(zip_path), media_type="application/zip", filename=zip_path.name)
+
     @app.get("/api/collections")
     def list_collections(_op: str = Depends(require_operator)) -> dict[str, Any]:
         cols = state.catalog.list_collections()
@@ -223,8 +394,36 @@ def create_app(
     def get_readiness(product_id: str, variant_id: str, _op: str = Depends(require_operator)) -> dict[str, Any]:
         product = state.catalog.get_product(product_id)
         variant = state.catalog.get_variant(product_id, variant_id)
-        report = evaluate_readiness(product, variant)
+        report = evaluate_readiness(product, variant, catalog=state.catalog)
         return report.model_dump()
+
+    @app.post("/api/products/{product_id}/variants/{variant_id}/verify-3d")
+    def verify_variant_3d(product_id: str, variant_id: str, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        product = state.catalog.get_product(product_id)
+        variant = state.catalog.get_variant(product_id, variant_id)
+        models = [a for a in variant.assets if a.media_type == AssetMediaType.MODEL_3D]
+        if not models:
+            raise BuilderError(
+                BuilderErrorCode.UNSUPPORTED_RECONSTRUCTION_LEVEL,
+                "Variant has no authentic 3D mesh (.glb/.gltf/.obj) attached for Level C verification.",
+                http_status=422,
+            )
+        model_asset = models[0]
+        model_path = state.catalog.resolve_asset_local_path(model_asset)
+        photos = [
+            (a, state.catalog.resolve_asset_local_path(a))
+            for a in variant.assets
+            if a.media_type == AssetMediaType.IMAGE
+        ]
+        receipt = verify_3d_model_against_photos(
+            product_id=product.product_id,
+            variant_id=variant.variant_id,
+            model_asset=model_asset,
+            model_path=model_path,
+            photo_assets=photos,
+            renderer=SoftwareMesh3DRenderer(),
+        )
+        return {"receipt": receipt.model_dump()}
 
     @app.get("/api/products/{product_id}/variants/{variant_id}/assets/{asset_id}/file")
     def get_source_asset_file(
@@ -239,6 +438,94 @@ def create_app(
             raise BuilderError(BuilderErrorCode.NOT_FOUND, f"Source asset '{asset_id}' not found.", http_status=404)
         local_path = state.catalog.resolve_asset_local_path(asset)
         return FileResponse(path=str(local_path))
+
+    # --- Reusable Production Presets ---
+    @app.get("/api/presets")
+    def list_presets(
+        product_id: str | None = Query(default=None),
+        variant_id: str | None = Query(default=None),
+        _op: str = Depends(require_operator),
+    ) -> dict[str, Any]:
+        presets = state.repo.list_presets()
+        if product_id and variant_id:
+            product = state.catalog.get_product(product_id)
+            variant = state.catalog.get_variant(product_id, variant_id)
+            readiness = evaluate_readiness(product, variant, catalog=state.catalog)
+            evaluated = [evaluate_preset_against_readiness(p, readiness).model_dump() for p in presets]
+            return {"presets": evaluated, "evaluated": True}
+        return {"presets": [p.model_dump() for p in presets], "evaluated": False}
+
+    @app.post("/api/presets")
+    def create_preset(req: PresetCreateRequest, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        now = utc_now()
+        preset = ProductionPreset(
+            preset_id=f"preset_{uuid.uuid4().hex[:10]}",
+            name=req.name,
+            description=req.description,
+            category=req.category,
+            builtin=False,
+            motion_profile=req.motion_profile,
+            studio=req.studio,
+            output_spec=req.output_spec,
+            camera_trajectory=req.camera_trajectory,
+            tags=req.tags,
+            created_at=now,
+            updated_at=now,
+        )
+        return state.repo.save_preset(preset).model_dump()
+
+    @app.put("/api/presets/{preset_id}")
+    def update_preset(preset_id: str, req: PresetCreateRequest, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        existing = state.repo.get_preset(preset_id)
+        updated = existing.model_copy(
+            update={
+                "name": req.name,
+                "description": req.description,
+                "category": req.category,
+                "motion_profile": req.motion_profile,
+                "studio": req.studio,
+                "output_spec": req.output_spec,
+                "camera_trajectory": req.camera_trajectory,
+                "tags": req.tags,
+                "updated_at": utc_now(),
+            }
+        )
+        return state.repo.save_preset(updated).model_dump()
+
+    @app.post("/api/presets/{preset_id}/duplicate")
+    def duplicate_preset(preset_id: str, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        return state.repo.duplicate_preset(preset_id).model_dump()
+
+    @app.get("/api/presets/{preset_id}/export")
+    def export_preset(preset_id: str, _op: str = Depends(require_operator)) -> Response:
+        preset = state.repo.get_preset(preset_id)
+        payload = preset.model_dump(exclude={"builtin"})
+        return Response(
+            content=json.dumps(payload, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{preset.preset_id}.json"'},
+        )
+
+    @app.post("/api/presets/import")
+    def import_preset(payload: dict[str, Any], _op: str = Depends(require_operator)) -> dict[str, Any]:
+        # Strip any disallowed product-specific geometry/masks/kinematics fields to preserve portability
+        clean = {
+            k: v
+            for k, v in payload.items()
+            if k not in ("product_id", "variant_id", "masks", "kinematics_spec", "source_asset_ids", "builtin")
+        }
+        now = utc_now()
+        clean["preset_id"] = f"preset_{uuid.uuid4().hex[:10]}"
+        clean["builtin"] = False
+        clean["created_at"] = now
+        clean["updated_at"] = now
+        preset = ProductionPreset.model_validate(clean)
+        return state.repo.save_preset(preset).model_dump()
+
+    @app.delete("/api/presets/{preset_id}")
+    def delete_preset(preset_id: str, _op: str = Depends(require_operator)) -> dict[str, Any]:
+        state.repo.delete_preset(preset_id)
+        return {"deleted": preset_id}
 
     # --- Component Masks & Refinement ---
     @app.post("/api/products/{product_id}/variants/{variant_id}/assets/{asset_id}/masks/extract")
@@ -343,6 +630,7 @@ def create_app(
         cust_rgba, orig_rgba, active_asset_id, _ = state.pipeline.render_interactive_preview_frame(
             product,
             variant,
+            frame_colors=req.frame_colors,
             temple_colors=req.temple_colors,
             lens_colors=req.lens_colors,
             studio=req.studio,
@@ -367,7 +655,7 @@ def create_app(
     def create_draft(req: DraftCreateRequest, operator_id: str = Depends(require_operator)) -> dict[str, Any]:
         product = state.catalog.get_product(req.product_id)
         variant = state.catalog.get_variant(req.product_id, req.variant_id)
-        readiness = evaluate_readiness(product, variant)
+        readiness = evaluate_readiness(product, variant, catalog=state.catalog)
         bundles = state.repo.get_mask_bundles_for_variant(req.product_id, req.variant_id)
         now = utc_now()
         draft = DraftConfiguration(
@@ -379,6 +667,7 @@ def create_app(
             source_asset_ids=[a.asset_id for a in variant.assets],
             source_asset_hashes={a.asset_id: (a.sha256 or "") for a in variant.assets},
             mask_bundle_ids={aid: b.bundle_id for aid, b in bundles.items()},
+            frame_colors=req.frame_colors,
             temple_colors=req.temple_colors,
             lens_colors=req.lens_colors,
             studio=req.studio,
@@ -414,6 +703,8 @@ def create_app(
         updates: dict[str, Any] = {"version": draft.version + 1, "updated_at": utc_now()}
         if req.name is not None:
             updates["name"] = req.name
+        if req.frame_colors is not None:
+            updates["frame_colors"] = req.frame_colors
         if req.temple_colors is not None:
             updates["temple_colors"] = req.temple_colors
         if req.lens_colors is not None:
@@ -439,6 +730,7 @@ def create_app(
         draft = state.repo.get_draft(draft_id)
         updated = draft.model_copy(
             update={
+                "frame_colors": FrameColorConfig(),
                 "temple_colors": TempleColorConfig(),
                 "lens_colors": LensColorConfig(),
                 "studio": StudioEnvironmentConfig(),
@@ -497,6 +789,8 @@ def create_app(
             "mp4": "video/mp4",
             "webm_alpha": "video/webm",
             "png_sequence": "application/zip",
+            "still_png": "image/png",
+            "still_jpg": "image/jpeg",
         }.get(job.output.format.value, "application/octet-stream")
         return FileResponse(path=job.output.output_path, media_type=media_type)
 

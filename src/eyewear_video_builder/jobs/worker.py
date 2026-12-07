@@ -1,7 +1,8 @@
-"""Asynchronous Background Render & Screening Job Manager with Crash Recovery (Sections 15, 18, 19)."""
+"""Asynchronous Background Render & Screening Job Manager with Crash Recovery (Sections 08, 14)."""
 
 from __future__ import annotations
 
+import gc
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -10,6 +11,7 @@ from pathlib import Path
 from eyewear_video_builder.catalog.base import CatalogAdapter
 from eyewear_video_builder.catalog.readiness import assert_motion_supported, evaluate_readiness
 from eyewear_video_builder.engine.encoder import validate_output_constraints
+from eyewear_video_builder.engine.motion_engine import max_zoom_for_profile
 from eyewear_video_builder.engine.pipeline import EyewearRenderPipeline, RenderCancelledError
 from eyewear_video_builder.errors import BuilderError, BuilderErrorCode
 from eyewear_video_builder.models.motion import MotionProfile
@@ -20,7 +22,7 @@ from eyewear_video_builder.storage.repository import BuilderRepository, utc_now
 
 
 class RenderJobManager:
-    """Executes heavy video rendering and fidelity screening off the API request thread."""
+    """Executes bounded-memory video rendering and fidelity screening off the API request thread."""
 
     def __init__(
         self,
@@ -30,7 +32,7 @@ class RenderJobManager:
         repo: BuilderRepository,
         output_root: Path,
         signing_secret: str,
-        max_workers: int = 2,
+        max_workers: int = 1,
     ) -> None:
         self.catalog = catalog
         self.pipeline = pipeline
@@ -38,11 +40,11 @@ class RenderJobManager:
         self.output_root = output_root.resolve()
         self.output_root.mkdir(parents=True, exist_ok=True)
         self.signing_secret = signing_secret
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="eyb-render")
+        self.max_workers = max(1, max_workers)
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="eyb-render")
         self._futures: dict[str, Future] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
-        # Safe startup recovery for any jobs interrupted by a previous crash/restart
         self.recovered_jobs = self.repo.recover_interrupted_jobs()
 
     def shutdown(self, wait: bool = True) -> None:
@@ -66,20 +68,23 @@ class RenderJobManager:
         draft = self.repo.get_draft(draft_id)
         product = self.catalog.get_product(draft.product_id)
         variant = self.catalog.get_variant(draft.product_id, draft.variant_id)
-        readiness = evaluate_readiness(product, variant)
+        readiness = evaluate_readiness(product, variant, catalog=self.catalog)
         profile = MotionProfile(draft.motion_profile)
         assert_motion_supported(readiness, profile)
 
         output_spec = output_override or OutputSpec.model_validate(draft.output_config or {})
         output_spec = output_spec.model_copy(update={"mode": mode})
         eff_spec = output_spec
-        if mode == RenderMode.PREVIEW and output_spec.resolution.value != "720p":
+        if mode == RenderMode.PREVIEW and not output_spec.is_still_image() and output_spec.resolution.value != "720p":
             eff_spec = output_spec.model_copy(update={"resolution": "720p"})
         validate_output_constraints(
             eff_spec,
             draft.studio.background_mode,
             readiness.max_native_width,
             readiness.max_native_height,
+            usable_source_width=readiness.usable_native_width,
+            usable_source_height=readiness.usable_native_height,
+            max_zoom_factor=max_zoom_for_profile(profile),
         )
 
         now = utc_now()
@@ -93,7 +98,7 @@ class RenderJobManager:
             draft_version=draft.version,
             operator_id=operator_id,
         )
-        total_frames = max(2, int(round(eff_spec.duration_seconds * eff_spec.fps)))
+        total_frames = 1 if eff_spec.is_still_image() else max(2, int(round(max(0.5, eff_spec.duration_seconds) * eff_spec.fps)))
         job = RenderJob(
             job_id=job_id,
             idempotency_key=idempotency_key,
@@ -226,6 +231,7 @@ class RenderJobManager:
                 product,
                 variant,
                 motion_profile=profile,
+                frame_colors=draft.frame_colors,
                 temple_colors=draft.temple_colors,
                 lens_colors=draft.lens_colors,
                 studio=draft.studio,
@@ -238,7 +244,6 @@ class RenderJobManager:
                 is_cancelled=_is_cancelled,
             )
 
-            # Re-verify signed job claim before committing output & running screening
             job = self.repo.get_job(job_id)
             verify_job_claim(self.signing_secret, job)
             job = self.repo.save_job(
@@ -258,6 +263,7 @@ class RenderJobManager:
                 product_id=job.product_id,
                 variant_id=job.variant_id,
                 motion_profile=profile,
+                frame_colors=draft.frame_colors,
                 temple_colors=draft.temple_colors,
                 lens_colors=draft.lens_colors,
                 studio=draft.studio,
@@ -266,8 +272,12 @@ class RenderJobManager:
             )
             self.repo.save_screening_report(report)
 
+            # Release prepared full-res arrays immediately after screening
+            artifacts.prepared_assets.clear()
+            del artifacts
+            gc.collect()
+
             now = utc_now()
-            # Generation success NEVER implies automatic approval or publication!
             self.repo.save_job(
                 job.model_copy(
                     update={
@@ -285,6 +295,7 @@ class RenderJobManager:
 
         except RenderCancelledError:
             self._mark_cancelled(self.repo.get_job(job_id))
+            gc.collect()
         except BuilderError as exc:
             curr = self.repo.get_job(job_id)
             self.repo.save_job(
@@ -299,6 +310,7 @@ class RenderJobManager:
                     }
                 )
             )
+            gc.collect()
         except Exception as exc:
             curr = self.repo.get_job(job_id)
             self.repo.save_job(
@@ -312,6 +324,7 @@ class RenderJobManager:
                     }
                 )
             )
+            gc.collect()
 
     def _mark_cancelled(self, job: RenderJob) -> None:
         self.repo.save_job(

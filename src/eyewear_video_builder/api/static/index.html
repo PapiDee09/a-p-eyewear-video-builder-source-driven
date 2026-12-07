@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A&amp;P — Eyewear Video Builder</title>
+  <title>Eyewear Video Builder — Production Workspace</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -13,8 +13,10 @@
       <span class="brand-sep"></span>
       <span class="brand-title">EYEWEAR VIDEO BUILDER</span>
       <span class="badge badge-subtle" id="engineStatusBadge">Checking engine…</span>
+      <span class="badge badge-subtle" id="workflowStatePill">STATE: PREVIEW</span>
     </div>
     <div class="topbar-actions">
+      <button class="btn btn-ghost" id="btnDiagnostics">Diagnostics</button>
       <button class="btn btn-ghost" id="btnReviewQueue">Review Queue <span class="count-pill" id="reviewCountPill">0</span></button>
       <button class="btn btn-ghost" id="btnResetDraft">Reset</button>
       <button class="btn btn-ghost" id="btnDuplicateDraft">Duplicate</button>
@@ -25,10 +27,14 @@
   </header>
 
   <main class="workspace">
-    <!-- LEFT — SOURCE AND ASSETS -->
+    <!-- LEFT — PRODUCT WORKSPACE -->
     <aside class="pane pane-left">
-      <div class="pane-header">
-        <h2>Source &amp; Assets</h2>
+      <div class="pane-header row-between">
+        <h2>Product Workspace</h2>
+        <div class="toolbar-group">
+          <button class="btn btn-xs btn-primary" id="btnOpenImportModal">+ Import</button>
+          <button class="btn btn-xs btn-secondary" id="btnExportPackage" title="Export reusable product package ZIP">Export</button>
+        </div>
       </div>
       <div class="pane-body">
         <div class="field-group">
@@ -55,8 +61,15 @@
           </div>
           <div class="meta-grid">
             <div><span class="meta-label">Max Source</span><strong id="metaMaxRes">—</strong></div>
+            <div><span class="meta-label">Usable FG</span><strong id="metaUsableFg">—</strong></div>
             <div><span class="meta-label">Native 4K</span><strong id="metaNative4k">—</strong></div>
-            <div><span class="meta-label">Foldables Mech</span><strong id="metaFoldMech">—</strong></div>
+          </div>
+          <div class="meta-grid" style="margin-top:6px">
+            <div style="grid-column: span 2"><span class="meta-label">Mechanical Mode</span><strong id="metaFoldMech">—</strong></div>
+            <div><span class="meta-label">3D Assets</span><strong id="meta3dCount">0</strong></div>
+          </div>
+          <div id="verify3dActionRow" hidden style="margin-top:8px">
+            <button class="btn btn-xs btn-secondary" id="btnVerify3dModel" style="width:100%">Run Level C 3D Photo Verification</button>
           </div>
           <div id="readinessWarnings" class="warning-list"></div>
           <div id="missingViewsList" class="missing-list"></div>
@@ -68,13 +81,14 @@
         </section>
 
         <section class="panel-card">
-          <h3>Source Videos</h3>
+          <h3>Source Videos &amp; 3D Assets</h3>
           <div id="sourceVideoList" class="video-list"></div>
+          <div id="source3dList" class="video-list"></div>
         </section>
       </div>
     </aside>
 
-    <!-- CENTRE — LIVE PRODUCT PREVIEW -->
+    <!-- CENTRE — PRODUCTION VIEWPORT -->
     <section class="pane pane-centre">
       <div class="preview-toolbar">
         <div class="toolbar-group">
@@ -91,7 +105,8 @@
 
       <div class="stage-wrapper" id="stageWrapper">
         <div class="stage-empty" id="stageEmpty">
-          <p>Connect an A&amp;P catalog and select a product variant to inspect verified source assets.</p>
+          <p>Import a product folder or package (or connect a catalog) and select a variant to inspect verified source assets.</p>
+          <button class="btn btn-primary" id="btnEmptyImport" style="margin-top:10px">Import Product Assets</button>
         </div>
         <div class="stage-viewport" id="stageViewport" hidden>
           <div class="stage-canvas-stack" id="stageCanvasStack">
@@ -137,12 +152,73 @@
       </div>
     </section>
 
-    <!-- RIGHT — PRODUCT AND MOTION CONTROLS -->
+    <!-- RIGHT — PRODUCTION CONTROLS -->
     <aside class="pane pane-right">
       <div class="pane-header">
-        <h2>Product &amp; Motion Controls</h2>
+        <h2>Production Controls</h2>
       </div>
       <div class="pane-body">
+        <!-- Reusable Production Presets -->
+        <details class="control-section" open>
+          <summary>Production Presets</summary>
+          <div class="section-content">
+            <div class="field-group">
+              <label for="presetSelect">Reusable Preset (Readiness-Gated)</label>
+              <select id="presetSelect"></select>
+              <p class="helper-text" id="presetNote"></p>
+            </div>
+            <div class="toolbar-group" style="flex-wrap:wrap">
+              <button class="btn btn-xs btn-primary" id="btnApplyPreset">Apply</button>
+              <button class="btn btn-xs btn-secondary" id="btnSavePreset">Save As</button>
+              <button class="btn btn-xs btn-secondary" id="btnDuplicatePreset">Duplicate</button>
+              <button class="btn btn-xs btn-ghost" id="btnExportPreset">Export</button>
+              <label class="btn btn-xs btn-ghost" style="margin:0;cursor:pointer">
+                Import<input type="file" id="importPresetFile" accept=".json" hidden />
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <!-- Frame & Bridge Customisation -->
+        <details class="control-section">
+          <summary>Front Frame &amp; Bridge</summary>
+          <div class="section-content">
+            <div class="row-between">
+              <label class="checkbox-row">
+                <input type="checkbox" id="frameColorEnabled" /> Customise Front Frame
+              </label>
+              <button class="btn btn-xs btn-ghost" id="btnRestoreFrame">Restore Original</button>
+            </div>
+            <div class="field-row">
+              <label for="frameHexInput">Front Frame HEX</label>
+              <div class="color-input-wrap">
+                <input type="color" id="frameColorPicker" value="#22201E" />
+                <input type="text" id="frameHexInput" placeholder="#22201E" maxlength="7" />
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="frameMaterialSelect">Frame Surface Material</label>
+              <select id="frameMaterialSelect">
+                <option value="auto">Auto-Detect</option>
+                <option value="glossy_acetate">Glossy Acetate</option>
+                <option value="matte_acetate">Matte Acetate</option>
+                <option value="polished_metal">Polished Metal</option>
+                <option value="brushed_metal">Brushed Metal</option>
+              </select>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="bridgeLinkedCheck" checked /> Link Bridge to Front Frame
+            </label>
+            <div class="field-row" id="bridgeCustomRow" hidden>
+              <label for="bridgeHexInput">Independent Bridge HEX</label>
+              <div class="color-input-wrap">
+                <input type="color" id="bridgeColorPicker" value="#22201E" />
+                <input type="text" id="bridgeHexInput" placeholder="#22201E" maxlength="7" />
+              </div>
+            </div>
+          </div>
+        </details>
+
         <!-- Temple Colour Customisation -->
         <details class="control-section" open>
           <summary>Temple Colours</summary>
@@ -222,9 +298,9 @@
           </div>
         </details>
 
-        <!-- Motion Profile -->
+        <!-- Motion Profile & Mechanical Motion -->
         <details class="control-section" open>
-          <summary>Motion Profile</summary>
+          <summary>Motion &amp; Camera Profile</summary>
           <div class="section-content">
             <div class="field-group">
               <label for="motionProfileSelect">Supported Product Motion</label>
@@ -234,7 +310,7 @@
           </div>
         </details>
 
-        <!-- Studio Environment (Progressive Disclosure) -->
+        <!-- Studio Environment & Lighting -->
         <details class="control-section">
           <summary>Studio Environment &amp; Lighting</summary>
           <div class="section-content">
@@ -253,15 +329,27 @@
               <input type="color" id="bgCustomHex" value="#FFFFFF" />
             </div>
             <div class="field-row">
-              <label for="lightingModeSelect">Lighting</label>
+              <label for="lightingModeSelect">Lighting Mode</label>
               <select id="lightingModeSelect">
                 <option value="soft_studio">Soft Studio</option>
                 <option value="directional">Directional</option>
               </select>
             </div>
             <div class="field-row">
+              <label for="lightingAngleRange">Lighting Angle <span class="mono" id="lightingAngleVal">35°</span></label>
+              <input type="range" id="lightingAngleRange" min="-180" max="180" step="5" value="35" />
+            </div>
+            <div class="field-row">
+              <label for="lightingIntensityRange">Lighting Intensity <span class="mono" id="lightingIntensityVal">0.15</span></label>
+              <input type="range" id="lightingIntensityRange" min="0" max="1" step="0.05" value="0.15" />
+            </div>
+            <div class="field-row">
               <label for="contactShadowRange">Contact Shadow</label>
               <input type="range" id="contactShadowRange" min="0" max="1" step="0.05" value="0.28" />
+            </div>
+            <div class="field-row">
+              <label for="floatingShadowRange">Floating Shadow</label>
+              <input type="range" id="floatingShadowRange" min="0" max="1" step="0.05" value="0.22" />
             </div>
             <div class="field-row">
               <label for="reflectionRange">Reflection Intensity</label>
@@ -317,6 +405,8 @@
                 <option value="mp4">MP4 (H.264)</option>
                 <option value="webm_alpha">WebM Transparent (VP9 Alpha)</option>
                 <option value="png_sequence">PNG Image Sequence (RGBA ZIP)</option>
+                <option value="still_png">Still Image (RGBA PNG)</option>
+                <option value="still_jpg">Still Image (Commercial JPG)</option>
               </select>
             </div>
           </div>
@@ -324,6 +414,53 @@
       </div>
     </aside>
   </main>
+
+  <!-- IMPORT PRODUCT & MINIMUM ASSET REQUIREMENTS MODAL -->
+  <div class="modal-backdrop" id="importModal" hidden>
+    <div class="modal-dialog" style="height:auto;max-height:86vh">
+      <div class="modal-header">
+        <h2>Import Eyewear Product Package or Local Folder</h2>
+        <button class="btn btn-xs btn-ghost" id="btnCloseImportModal">Close</button>
+      </div>
+      <div class="modal-body" style="padding:16px;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:16px">
+        <div class="panel-card">
+          <h3>1. Local Folder Import (Read-Only Source Copy)</h3>
+          <div class="section-content" style="padding:0">
+            <div class="field-row"><label>Local Folder Path</label><input type="text" id="impFolderPath" placeholder="/Users/you/eyewear/foldables-model-01" /></div>
+            <div class="field-row"><label>Brand Name</label><input type="text" id="impBrand" placeholder="A&P" /></div>
+            <div class="field-row"><label>Collection Name</label><input type="text" id="impCollection" value="Foldables" /></div>
+            <div class="field-row"><label>Product Name</label><input type="text" id="impProduct" placeholder="Foldable Model 01" /></div>
+            <div class="field-row"><label>Variant Name</label><input type="text" id="impVariant" value="Obsidian" /></div>
+            <label class="checkbox-row"><input type="checkbox" id="impFoldable" checked /> Foldable Eyewear Mechanism</label>
+            <button class="btn btn-primary" id="btnRunFolderImport">Import Local Folder</button>
+          </div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+          <h3>2. Product Package Archive (.zip)</h3>
+          <div class="section-content" style="padding:0">
+            <input type="file" id="impPackageZipFile" accept=".zip" />
+            <button class="btn btn-secondary" id="btnRunZipImport">Upload &amp; Import Package ZIP</button>
+          </div>
+        </div>
+        <div class="panel-card">
+          <h3>Minimum Assets Required per Reconstruction Level</h3>
+          <div id="minRequirementsBox" class="helper-text" style="display:flex;flex-direction:column;gap:10px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DIAGNOSTICS MODAL -->
+  <div class="modal-backdrop" id="diagModal" hidden>
+    <div class="modal-dialog" style="width:min(760px,92vw);height:auto;max-height:82vh">
+      <div class="modal-header">
+        <h2>Engine, Hardware &amp; 3D Renderer Diagnostics</h2>
+        <button class="btn btn-xs btn-ghost" id="btnCloseDiagModal">Close</button>
+      </div>
+      <div class="modal-body" style="padding:16px;overflow-y:auto">
+        <pre id="diagOutput" class="mono" style="white-space:pre-wrap;margin:0;font-size:11.5px"></pre>
+      </div>
+    </div>
+  </div>
 
   <!-- HUMAN REVIEW & SCREENING QUEUE MODAL -->
   <div class="modal-backdrop" id="reviewModal" hidden>
